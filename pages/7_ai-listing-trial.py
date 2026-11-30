@@ -1,6 +1,5 @@
 import streamlit as st
 import openpyxl
-from openpyxl.styles import PatternFill, Font
 import io, os, re, json, time, zipfile, base64, hashlib, difflib, traceback, requests, threading, concurrent.futures
 from datetime import datetime, timedelta
 from PIL import Image
@@ -80,7 +79,6 @@ def upload_to_imgbb(image_bytes):
     if not keys_to_try:
         return None, "Sabhi ImgBB API keys ki hourly limit khatam ho chuki hai."
 
-    # Optimize image size for fast CDN upload
     try:
         img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img.thumbnail((1600, 1600))
@@ -114,18 +112,47 @@ def upload_to_imgbb(image_bytes):
 # 2. UNIVERSAL TEMPLATE & DROPDOWN PARSER
 # ==========================================
 def extract_template_schema(wb):
-    """Kisi bhi marketplace Excel sheet se headers, dropdowns aur data start row detect karta hai."""
-    skip = {'instruction', 'instructions', 'help', 'index', 'dropdown', 'valid values', 'masterdata', 'definitions', 'example'}
-    target_ws = next((wb[s] for s in wb.sheetnames if s.strip().lower() == 'template'), None)
-    if not target_ws:
-        target_ws = next((wb[s] for s in wb.sheetnames if not any(k in s.lower() for k in skip)), wb.worksheets[0])
+    """Kisi bhi marketplace Excel sheet se asli data sheet, headers aur dropdowns detect karta hai."""
+    skip_words = (
+        'instruction', 'guideline', 'help', 'index', 'dropdown', 'valid value',
+        'masterdata', 'definition', 'example', 'overview', 'summary', 'seller information', 'change log'
+    )
 
-    # Header row dhundhein (jisme SKU / Style / Title / Brand jaise words hon)
+    # 1. Agar 'Seller Information Sheet' (Ajio) hai to usme likhi target sheet uthayein
+    target_ws = None
+    if 'Seller Information Sheet' in wb.sheetnames:
+        t_val = str(wb['Seller Information Sheet'].cell(2, 1).value or '').strip()
+        if t_val in wb.sheetnames:
+            target_ws = wb[t_val]
+
+    # 2. Best sheet score karein (jisme sabse zyada columns aur SKU/Brand/MRP headers hon)
+    if target_ws is None:
+        best_sheet, best_score = None, -1
+        for sname in wb.sheetnames:
+            s_low = sname.strip().lower()
+            if any(w in s_low for w in skip_words):
+                continue
+            ws_try = wb[sname]
+            if ws_try.max_column < 6:
+                continue
+            score = ws_try.max_column
+            if s_low == 'template' or 'styles' in s_low:
+                score += 500
+            for r in range(1, min(10, ws_try.max_row + 1)):
+                row_vals = [str(ws_try.cell(r, c).value or '').strip().lower() for c in range(1, min(40, ws_try.max_column + 1))]
+                hits = sum(1 for v in row_vals if any(k in v for k in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'size', 'hsn']))
+                if hits >= 3:
+                    score += hits * 50
+            if score > best_score:
+                best_score, best_sheet = score, ws_try
+        target_ws = best_sheet or wb.worksheets[0]
+
+    # Header row dhundhein
     header_row = 1
     best_hits = 0
     for r in range(1, min(12, target_ws.max_row + 1)):
-        vals = [str(target_ws.cell(r, c).value or '').strip().lower() for c in range(1, min(60, target_ws.max_column + 1))]
-        hits = sum(1 for v in vals if any(w in v for w in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'color', 'size', 'image']))
+        vals = [str(target_ws.cell(r, c).value or '').strip().lower() for c in range(1, min(80, target_ws.max_column + 1))]
+        hits = sum(1 for v in vals if any(w in v for w in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'color', 'size', 'image', 'hsn']))
         if hits > best_hits:
             best_hits = hits
             header_row = r
@@ -177,7 +204,6 @@ def extract_template_schema(wb):
     except Exception:
         pass
 
-    # Meesho 'Validation' sheet ya Amazon 'Dropdown Lists' sheet support
     for sname in wb.sheetnames:
         if 'validation' in sname.lower() or 'dropdown' in sname.lower():
             vws = wb[sname]
@@ -199,7 +225,6 @@ def extract_template_schema(wb):
             if c in col_dropdowns:
                 col_dropdowns[c] = list(dict.fromkeys(col_dropdowns[c]))
 
-    # Data start row (skip meta/example rows)
     start_row = header_row + 1
     while start_row <= target_ws.max_row:
         row_txt = " ".join(str(target_ws.cell(start_row, c).value or '').lower() for c in range(1, min(15, target_ws.max_column + 1)))
@@ -213,7 +238,6 @@ def extract_template_schema(wb):
     return target_ws, header_row, start_row, headers, col_dropdowns
 
 def enforce_strict_dropdown(val, options):
-    """Strictly dropdown list me se hi best match return karta hai."""
     if not options:
         return val
     str_opts = [str(o).strip() for o in options if str(o).strip()]
@@ -225,7 +249,6 @@ def enforce_strict_dropdown(val, options):
     for o in str_opts:
         if o.lower() == v_str.lower():
             return o
-    # Size prefix match e.g. 'L' -> 'L (l)'
     for o in str_opts:
         if o.lower().startswith(f"{v_str.lower()} (") or re.sub(r'\s*\([^)]*\)', '', o).strip().lower() == v_str.lower():
             return o
@@ -240,15 +263,13 @@ def ask_gemini_to_fill_template(image_bytes, folder_name, headers, col_dropdowns
     if not api_key:
         raise ValueError("Gemini API Key missing hai! Secrets ya Sidebar me GEMINI_API_KEY dalein.")
 
-    # AI ke liye compact schema banayein (headers + unke dropdown options)
     schema_lines = []
     for c, h_name in headers.items():
-        # Image URL columns ko skip karein kyunki unhe ImgBB direct bharega
         if any(w in h_name.lower() for w in ['image', 'model1', 'model2', 'model3', 'swatch', 'media_location']):
             continue
         opts = col_dropdowns.get(c, [])
         if opts:
-            sample_opts = opts[:60]  # Token limit bachane ke liye top 60 options
+            sample_opts = opts[:60]
             schema_lines.append(f'- "{h_name}": STRICTLY CHOOSE ONE FROM {json.dumps(sample_opts, ensure_ascii=False)}')
         else:
             schema_lines.append(f'- "{h_name}": Free text / number')
@@ -274,16 +295,21 @@ Template Columns:
 {chr(10).join(schema_lines)}
 """
     b64 = base64.b64encode(image_bytes).decode("utf-8")
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
     payload = {
         "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64}}]}],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}
     }
-    res = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, 60))
-    if not res.ok:
-        raise RuntimeError(f"Gemini API Error ({res.status_code}): {res.text[:300]}")
-    text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(re.search(r'\{[\s\S]*\}', text).group(0))
+
+    last_err = ""
+    for model_name in ("gemini-3.8-flash", "gemini-2.5-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        res = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, 60))
+        if res.ok:
+            text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+            return json.loads(re.search(r'\{[\s\S]*\}', text).group(0))
+        last_err = f"Gemini API Error ({res.status_code} on {model_name}): {res.text[:300]}"
+
+    raise RuntimeError(last_err)
 
 @st.dialog("⚠️ Kuch Images Upload Nahi Ho Saki (ImgBB Issue)", width="large")
 def show_upload_issue_popup(failures, file_bytes, file_name):
@@ -319,7 +345,6 @@ if st.button("🚀 AI Se Template Read Karwayein & File Fill Karein", type="prim
         st.error("Kripya ZIP aur Marketplace Template dono upload karein!")
     else:
         try:
-            # Parse ZIP
             folders = {}
             with zipfile.ZipFile(zip_file, 'r') as z:
                 for info in z.infolist():
@@ -342,14 +367,12 @@ if st.button("🚀 AI Se Template Read Karwayein & File Fill Karein", type="prim
             progress = st.progress(0.0)
             total_steps = len(folders)
 
-            # Image columns detect karein
             img_cols = [c for c, h in headers.items() if any(k in h.lower() for k in ['image', 'model1', 'model2', 'model3', 'model4', 'model5', 'media_location']) and 'swatch' not in h.lower()]
 
             for idx_f, (fld, img_list) in enumerate(folders.items(), 1):
                 clean_fld = re.sub(r'[\s_]+', '-', fld.strip())
                 st.write(f"⏳ Processing **{clean_fld}** ({idx_f}/{total_steps}): Uploading images & running AI Vision...")
 
-                # 1. Parallel ImgBB Upload (with 10-key rotation)
                 urls = []
                 with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
                     futs = {ex.submit(upload_to_imgbb, b): fname for fname, b in img_list}
@@ -360,30 +383,25 @@ if st.button("🚀 AI Se Template Read Karwayein & File Fill Karein", type="prim
                         else:
                             upload_failures.append({"Folder": fld, "Image": futs[fut], "Reason": err})
 
-                # 2. Ask Gemini to fill all columns based on image + dropdowns
                 ai_row_data = ask_gemini_to_fill_template(img_list[0][1], clean_fld, headers, col_dropdowns, user_ctx)
 
-                # 3. Har size ke liye row write karein
                 for sz in sizes:
                     full_sku = f"{clean_fld}-{sz}"
                     for c, h_name in headers.items():
                         h_low = h_name.lower()
                         val = ai_row_data.get(h_name, "")
 
-                        # SKU & Size overrides per variant
                         if any(k in h_low for k in ['sku', 'item sku', 'seller sku', 'vendor sku']) and 'parent' not in h_low:
                             val = full_sku
                         elif h_low.lstrip('*') in ('size', 'brand size', 'standard size', 'standardsize', 'variation', 'size value', 'apparel size value', 'bottoms size value'):
                             val = sz
 
-                        # Strictly Dropdown Enforcement
                         if c in col_dropdowns and val not in (None, ''):
                             val = enforce_strict_dropdown(val, col_dropdowns[c])
 
                         if val not in (None, ''):
                             ws.cell(curr_r, c).value = val
 
-                    # Image URLs fill karein
                     for i_u, u in enumerate(urls):
                         if i_u < len(img_cols):
                             ws.cell(curr_r, img_cols[i_u]).value = u
