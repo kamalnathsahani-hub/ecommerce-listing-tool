@@ -15,6 +15,6 @@ except Exception:
     GROQ_API_KEY = ""
 
 # Models configuration
-GEMINI_VISION_MODEL = "gemini-2.0-flash"
+GEMINI_VISION_MODEL = "gemini-3.8-flash"
 NVIDIA_MODEL = "soning"
 GROQ_VISION_MODEL = "llama-3.2-11b-vision-preview"
