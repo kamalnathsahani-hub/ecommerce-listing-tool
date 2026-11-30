@@ -30,9 +30,10 @@ with st.sidebar:
     )
     default_mp_name = st.text_input(
         "Default Marketplace Name (for Direct Files)",
-        value="Flipkart",
+        value="",
+        placeholder="e.g., Flipkart, Amazon, Myntra",
         help="Agar direct marketplace file me channel name column na ho to ye naam use hoga."
-    )
+    ).strip() or "Marketplace"
 
 uploaded_files = st.file_uploader(
     "Upload Order, Payment, Ad (PLA/PCA) ya Reco File(s) — CSV, XLSX, XLS, or ZIP",
@@ -98,6 +99,48 @@ def get_return_action_plan(reason_str, ret_rate_pct):
             return "🔍 High Return Audit: Top return comments check karke listing title, size chart aur packaging improve karein"
         return "✅ Monitor: Return comments/settlement status track karein"
 
+def safe_read_csv(raw_bytes):
+    # 1. Decode sample lines to find the actual header row (skips PLA/PCA metadata rows)
+    text_sample = ""
+    for enc in ("utf-8-sig", "utf-8", "latin1"):
+        try:
+            text_sample = raw_bytes[:50000].decode(enc, errors="replace")
+            break
+        except Exception:
+            continue
+
+    lines = text_sample.splitlines()
+    best_skip = 0
+    max_cols = 0
+    for idx, line in enumerate(lines[:30]):
+        col_count = line.count(",")
+        if col_count > max_cols:
+            max_cols = col_count
+            best_skip = idx
+
+    # 2. Try fast C-engine first, then fallback to python engine with on_bad_lines="skip"
+    for enc in ("utf-8-sig", "latin1"):
+        try:
+            return pd.read_csv(
+                io.BytesIO(raw_bytes),
+                skiprows=best_skip,
+                encoding=enc,
+                low_memory=False
+            )
+        except Exception:
+            try:
+                return pd.read_csv(
+                    io.BytesIO(raw_bytes),
+                    skiprows=best_skip,
+                    encoding=enc,
+                    engine="python",
+                    on_bad_lines="skip"
+                )
+            except Exception:
+                continue
+
+    return pd.DataFrame()
+
 def read_raw_tables(file_obj):
     fname = file_obj.name
     lower = fname.lower()
@@ -111,7 +154,9 @@ def read_raw_tables(file_obj):
                 with z.open(inner) as f:
                     raw_bytes = f.read()
                     if ilower.endswith(".csv"):
-                        tables.append((inner, pd.read_csv(io.BytesIO(raw_bytes), low_memory=False)))
+                        df_csv = safe_read_csv(raw_bytes)
+                        if not df_csv.empty:
+                            tables.append((inner, df_csv))
                     elif ilower.endswith((".xlsx", ".xls")):
                         xl = pd.ExcelFile(io.BytesIO(raw_bytes))
                         for sh in xl.sheet_names:
@@ -119,7 +164,9 @@ def read_raw_tables(file_obj):
                             if not sh_df.empty and len(sh_df.columns) >= 3:
                                 tables.append((f"{inner}::{sh}", sh_df))
     elif lower.endswith(".csv"):
-        tables.append((fname, pd.read_csv(file_obj, low_memory=False)))
+        df_csv = safe_read_csv(file_obj.read())
+        if not df_csv.empty:
+            tables.append((fname, df_csv))
     elif lower.endswith((".xlsx", ".xls")):
         xl = pd.ExcelFile(file_obj)
         for sh in xl.sheet_names:
@@ -195,12 +242,10 @@ def parse_ads_table(raw_df, source_name, mp_name):
     ad_norm["Impressions"] = pd.to_numeric(df[imp_col], errors="coerce").fillna(0.0) if imp_col else 0.0
     ad_norm["Clicks"] = pd.to_numeric(df[clk_col], errors="coerce").fillna(0.0) if clk_col else 0.0
 
-    # Filter out blank/total rows
     ad_norm = ad_norm[(ad_norm["Ad_Spend"] > 0) | (ad_norm["Ad_Orders"] > 0) | (ad_norm["Clicks"] > 0)].copy()
     return ad_norm
 
 def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
-    # Combine Orders
     if order_dfs:
         ord_raw = pd.concat(order_dfs, ignore_index=True)
         o_cols = {str(c).strip().lower(): c for c in ord_raw.columns}
@@ -239,7 +284,6 @@ def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
     else:
         odf = pd.DataFrame()
 
-    # Combine Payments
     if payment_dfs:
         pay_raw = pd.concat(payment_dfs, ignore_index=True)
         p_cols = {str(c).strip().lower(): c for c in pay_raw.columns}
@@ -268,7 +312,6 @@ def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
     else:
         pdf = pd.DataFrame(columns=["Join_Key", "Actual_Settlement", "Protection_Fund", "Pay_Sale_Amt", "Pay_Return_Type", "Pay_SKU"])
 
-    # Merge Orders + Payments
     if not odf.empty and not pdf.empty:
         merged = odf.merge(pdf, on="Join_Key", how="outer")
         merged["SKU_Code"] = merged["SKU_Code"].fillna(merged["Pay_SKU"]).fillna("UNKNOWN_SKU")
@@ -557,7 +600,7 @@ def build_cost_template(df):
 
 def apply_cost_file(df, cost_file):
     if cost_file.name.lower().endswith(".csv"):
-        cdf = pd.read_csv(cost_file)
+        cdf = safe_read_csv(cost_file.read())
     else:
         cdf = pd.read_excel(cost_file)
     c_cols = {str(c).strip().lower(): c for c in cdf.columns}
@@ -714,10 +757,8 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
         pf_rows = sub[sub["Protection_Fund"] != 0]
         pf_sum = round(abs(pf_rows["Protection_Fund"].sum()))
         pf_cnt = len(pf_rows)
-        # NEW: SPF Claim Product Cost (for DN)
         spf_cogs = round(abs(pf_rows["Effective_COGS"].sum()))
 
-        # NEW: Ad Spend from PLA/PCA for this channel
         mp_ad_spend = 0.0
         if ads_df is not None and not ads_df.empty:
             mp_ad_spend = round(ads_df.loc[ads_df["Marketplace"] == mp, "Ad_Spend"].sum())
@@ -733,7 +774,6 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
 
         b14_count = len(succ_rows)
         del_only_count = len(del_rows)
-        in_transit_count = b14_count - del_only_count
 
         b15_actual_pay = round(abs(succ_rows.loc[succ_rows["Actual_Settlement"] != 0, "Actual_Settlement"].sum()))
         zero_act_rows = succ_rows[succ_rows["Actual_Settlement"] == 0]
@@ -751,7 +791,6 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
         ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
         ws["B1"].border = BORDER_BOX
 
-        # DN Section (Other Charges + SPF Product Cost + GST on Product Cost)
         ws["E1"] = "Other Charges / DN"
         ws["E1"].font = FONT_LABEL_BOLD
         ws["F1"] = "Amount (₹)"
@@ -841,7 +880,7 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
         ws.column_dimensions["D"].width = 2.5
         ws.column_dimensions["G"].width = 2.5
 
-    # 2. AD PERFORMANCE & PRODUCT ACTION REPORT TAB (NEW)
+    # 2. AD PERFORMANCE & PRODUCT ACTION REPORT TAB
     ws_ad = wb.create_sheet(title="Ad Performance & Actions")
     ws_ad.views.sheetView[0].showGridLines = True
     ws_ad["A1"] = "PRODUCT-WISE AD SPEND, ORGANIC vs AD ORDERS & ACTION REPORT"
