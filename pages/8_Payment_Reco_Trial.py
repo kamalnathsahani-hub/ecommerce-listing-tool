@@ -4,21 +4,24 @@ import numpy as np
 import zipfile
 import io
 import re
+import subprocess
+import sys
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.chart import BarChart, Reference
 from openpyxl.comments import Comment
 
+# Auto-install pypdf if not available
 try:
     from pypdf import PdfReader
     PDF_SUPPORT = True
 except ImportError:
     try:
-        import PyPDF2
-        PdfReader = PyPDF2.PdfReader
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "pypdf"])
+        from pypdf import PdfReader
         PDF_SUPPORT = True
-    except ImportError:
+    except Exception:
         PDF_SUPPORT = False
 
 st.set_page_config(page_title="Payment Reco v4.0 — Universal Multi-Format & Invoice Reco", layout="wide")
@@ -118,9 +121,10 @@ def detect_invoice_marketplace(text, filename):
 
 def parse_invoice_documents(inv_files):
     """
-    Reads PDF/ZIP invoices, ignores regular settlement charges (commission, shipping, fixed/closing fee),
-    and extracts extra charges (Ads, Service fee, VFH/VFS, MFB, Storage, Penalty) + their GST,
-    separating Debit Notes / Tax Invoices (Column E/F) and Credit Notes (Column H/I).
+    Exact parser for Flipkart & Myntra Tax Invoices and Credit Notes:
+    - Ignores regular settlement fees (Shipping, Commission, Fixed, Cancellation, Collection).
+    - Extracts Ad Services Fee, Promotion Charges, Franchise Fee, Customer Add-ons Recovery, EORS CN, etc.
+    - Separates Base Taxable Value & exact 18% GST (IGST / CGST+SGST) right underneath each entry.
     """
     extracted_entries = []
     if not inv_files or not PDF_SUPPORT:
@@ -139,21 +143,12 @@ def parse_invoice_documents(inv_files):
         elif fname.lower().endswith(".pdf"):
             pdf_items.append((fname, f_obj.read()))
 
-    # Keywords already covered in Payment Reco sheet (to be ignored)
+    # Regular fees already settled in Order Payment Reco (Ignore these)
     IGNORE_KEYWORDS = [
-        "commission", "marketplace fee", "shipping fee", "shipping charge",
-        "forward shipping", "reverse shipping", "logistics fee", "courier charge",
-        "fixed fee", "closing fee", "collection fee", "pick and pack", "weight handling"
-    ]
-
-    # Extra charges keywords NOT in regular order settlement
-    EXTRA_KEYWORDS = [
-        ("Advertisement / Ad Services Fee", ["advertisement", "ad service", "ad fee", "sponsored", "pla ", "product listing ad", "campaign"]),
-        ("MFB / Marketing Charges", ["mfb", "marketing fee", "marketing charge", "promotion fee", "promotional", "visibility"]),
-        ("VFH / VFS Charges", ["vfh", "vfs", "value added", "fulfillment service"]),
-        ("Service / Subscription Fee", ["service fee", "service charge", "account management", "subscription", "catalog", "photoshoot", "onboarding"]),
-        ("Storage / Warehouse Fee", ["storage fee", "warehouse", "inventory storage", "aging fee"]),
-        ("Penalty / SLA Breach Charge", ["penalty", "breach", "cancellation charge", "non-compliance", "late dispatch"])
+        "shipping fee", "shipping charge", "forward shipping", "reverse shipping",
+        "commission fee", "commission", "fixed fee", "closing fee",
+        "cancellation fee", "collection fee", "pick and pack", "weight handling",
+        "marketplace fee"
     ]
 
     for pdf_name, pdf_bytes in pdf_items:
@@ -163,83 +158,111 @@ def parse_invoice_documents(inv_files):
 
         mp_tag = detect_invoice_marketplace(text, pdf_name)
         text_lower = text.lower()
-        is_credit_note = ("credit note" in text_lower) or ("credit memo" in text_lower) or bool(re.search(r"\bcn[-_/ ]?\d+", text_lower))
+
+        is_credit_note = (
+            ("credit note" in text_lower)
+            or ("credit memo" in text_lower)
+            or ("credit_note" in pdf_name.lower())
+            or bool(re.search(r"\b(?:fkcka|m27kacn|cn[-_/])\w+", text_lower))
+        )
         doc_type = "CREDIT_NOTE" if is_credit_note else "DEBIT_NOTE"
 
-        # Extract Invoice / CN Number
-        inv_match = re.search(r"(?:invoice|credit note|document)\s*(?:no|number|#)?\s*[:\-]?\s*([A-Z0-9\-\/]{5,25})", text, re.IGNORECASE)
-        doc_no = inv_match.group(1) if inv_match else pdf_name.split("/")[-1][:18]
-
-        # Extract GST components (CGST, SGST, IGST)
-        cgst_vals = [float(x.replace(",", "")) for x in re.findall(r"cgst[^\d\n]{0,20}([\d,]+\.\d{2})", text_lower)]
-        sgst_vals = [float(x.replace(",", "")) for x in re.findall(r"sgst[^\d\n]{0,20}([\d,]+\.\d{2})", text_lower)]
-        igst_vals = [float(x.replace(",", "")) for x in re.findall(r"igst[^\d\n]{0,20}([\d,]+\.\d{2})", text_lower)]
-        tot_tax_vals = [float(x.replace(",", "")) for x in re.findall(r"(?:total tax|total gst|tax amount)[^\d\n]{0,20}([\d,]+\.\d{2})", text_lower)]
-
-        if tot_tax_vals:
-            doc_gst = max(tot_tax_vals)
+        # Extract Document / Invoice / CN Number
+        inv_match = re.search(
+            r"(?:Credit Note #|Invoice #|Invoice No|Credit Note No)\s*[:\-]?\s*([A-Z0-9\-\/]{6,25})",
+            text,
+            re.IGNORECASE
+        )
+        if inv_match:
+            doc_no = inv_match.group(1).strip()
         else:
-            doc_gst = round(sum(cgst_vals) + sum(sgst_vals) + sum(igst_vals), 2)
+            fn_match = re.search(r"([A-Z0-9]{6,}[-_]?\d+)", pdf_name.split("/")[-1])
+            doc_no = fn_match.group(1) if fn_match else pdf_name.split("/")[-1][:16]
 
-        # Extract Taxable / Subtotal amount
-        taxable_vals = [float(x.replace(",", "")) for x in re.findall(r"(?:taxable value|taxable amount|sub\s*total|total taxable)[^\d\n]{0,25}([\d,]+\.\d{2})", text_lower)]
-        grand_vals = [float(x.replace(",", "")) for x in re.findall(r"(?:grand total|invoice total|total amount|net payable)[^\d\n]{0,25}([\d,]+\.\d{2})", text_lower)]
+        # Clean lines for structured row extraction
+        clean_lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+        flat_text = " | ".join(clean_lines)
 
-        # Line-by-line scan for extra charges
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        matched_line_items = []
-        for ln in lines:
-            ln_low = ln.lower()
-            if any(ig in ln_low for ig in IGNORE_KEYWORDS):
+        found_items = []
+
+        # --- PATTERN A: FLIPKART TABLE FORMAT ---
+        # Format: <6-digit SAC> | <Description> | <Taxable> | <Rate e.g. 18.0> | <IGST Amt> | <Total>
+        fk_pattern = re.finditer(
+            r"\b(99\d{4})\b\s*\|\s*([^|]+?)\s*\|\s*([\d,]+\.\d{2})\s*\|\s*(\d+(?:\.\d+)?)\s*\|\s*([\d,]+\.\d{2})\s*\|\s*([\d,]+\.\d{2})",
+            flat_text
+        )
+        for m in fk_pattern:
+            sac, desc, taxable_s, rate_s, gst_s, total_s = m.groups()
+            desc_clean = desc.strip()
+            desc_low = desc_clean.lower()
+
+            if any(ig in desc_low for ig in IGNORE_KEYWORDS):
                 continue
-            for label, kw_list in EXTRA_KEYWORDS:
-                if any(kw in ln_low for kw in kw_list):
-                    nums = [float(n.replace(",", "")) for n in re.findall(r"([\d,]+\.\d{2})", ln)]
-                    if nums:
-                        # Usually first decimal in line is taxable value, last is total
-                        base_amt = nums[0] if len(nums) > 1 else (round(nums[0] / 1.18, 2) if doc_gst == 0 else nums[0])
-                        matched_line_items.append((label, base_amt))
-                    break
 
-        if matched_line_items:
-            # Group by label within the same invoice
-            grp_map = {}
-            for lbl, amt in matched_line_items:
-                grp_map[lbl] = grp_map.get(lbl, 0.0) + amt
-            total_base = sum(grp_map.values())
-            for lbl, amt in grp_map.items():
-                prop_gst = round(doc_gst * (amt / total_base), 2) if (doc_gst > 0 and total_base > 0) else 0.0
+            base_amt = float(taxable_s.replace(",", ""))
+            gst_amt = float(gst_s.replace(",", ""))
+            rate_val = float(rate_s)
+            if gst_amt == 0 and rate_val > 0:
+                gst_amt = round(base_amt * rate_val / 100.0, 2)
+
+            found_items.append((desc_clean, base_amt, gst_amt, rate_val))
+
+        # --- PATTERN B: MYNTRA TABLE FORMAT ---
+        # Format: <6-digit SAC> | <Description> | <Qty> | Rs <UnitPrice> | Rs <BasePrice> | Rs <IGST> | Rs <CGST> | Rs <SGST> | Rs <Total>
+        if not found_items:
+            myntra_pattern = re.finditer(
+                r"\b(99\d{4})\b\s*\|\s*([^|]+?)\s*\|\s*[\d.]+\s*\|\s*Rs\.?\s*[\d,]+\.\d{2}\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})",
+                flat_text,
+                re.IGNORECASE
+            )
+            for m in myntra_pattern:
+                sac, desc, base_s, igst_s, cgst_s, sgst_s, total_s = m.groups()
+                desc_clean = desc.strip()
+                desc_low = desc_clean.lower()
+
+                if any(ig in desc_low for ig in IGNORE_KEYWORDS):
+                    continue
+
+                base_amt = float(base_s.replace(",", ""))
+                gst_amt = round(
+                    float(igst_s.replace(",", "")) +
+                    float(cgst_s.replace(",", "")) +
+                    float(sgst_s.replace(",", "")),
+                    2
+                )
+                rate_val = round((gst_amt / base_amt) * 100, 1) if base_amt > 0 else 18.0
+                found_items.append((desc_clean, base_amt, gst_amt, rate_val))
+
+        # --- PATTERN C: FALLBACK FOR ANY OTHER PDF LAYOUT ---
+        if not found_items:
+            sac_m = re.search(r"\b(99\d{4})\b\s*\|?\s*([A-Za-z0-9 \-\/()]+)", flat_text)
+            if sac_m:
+                desc_clean = sac_m.group(2).split("|")[0].strip()
+                if not any(ig in desc_clean.lower() for ig in IGNORE_KEYWORDS):
+                    tot_m = re.search(
+                        r"\bTotal\b[^0-9]{0,20}(?:Rs\.?\s*)?([\d,]+\.\d{2})\s*\|\s*(?:Rs\.?\s*)?([\d,]+\.\d{2})",
+                        flat_text,
+                        re.IGNORECASE
+                    )
+                    if tot_m:
+                        base_amt = float(tot_m.group(1).replace(",", ""))
+                        gst_amt = float(tot_m.group(2).replace(",", ""))
+                        rate_val = round((gst_amt / base_amt) * 100, 1) if base_amt > 0 else 18.0
+                        found_items.append((desc_clean, base_amt, gst_amt, rate_val))
+
+        # Save extracted items with exact GST rate label
+        for desc_clean, base_amt, gst_amt, rate_val in found_items:
+            if base_amt > 0 or gst_amt > 0:
+                rate_str = f"{int(rate_val)}%" if rate_val == int(rate_val) else f"{rate_val}%"
                 extracted_entries.append({
                     "Marketplace": mp_tag,
                     "Doc_Type": doc_type,
-                    "Label": f"{lbl} ({doc_no})",
-                    "Base_Amount": round(amt, 2),
-                    "GST_Amount": round(prop_gst, 2),
+                    "Label": f"{desc_clean} ({doc_no})",
+                    "Base_Amount": round(base_amt, 2),
+                    "GST_Amount": round(gst_amt, 2),
+                    "GST_Rate": rate_str,
                     "Source_File": pdf_name
                 })
-        else:
-            # Fallback: if whole invoice is non-regular (not commission/shipping) and has a clear extra label
-            is_regular_only = any(ig in text_lower for ig in IGNORE_KEYWORDS) and not any(
-                kw in text_lower for _, kws in EXTRA_KEYWORDS for kw in kws
-            )
-            if not is_regular_only:
-                detected_lbl = "Other Service / Misc Fee"
-                for label, kw_list in EXTRA_KEYWORDS:
-                    if any(kw in text_lower for kw in kw_list):
-                        detected_lbl = label
-                        break
-                base_val = max(taxable_vals) if taxable_vals else (
-                    round(max(grand_vals) - doc_gst, 2) if grand_vals else 0.0
-                )
-                if base_val > 0 or doc_gst > 0:
-                    extracted_entries.append({
-                        "Marketplace": mp_tag,
-                        "Doc_Type": doc_type,
-                        "Label": f"{detected_lbl} ({doc_no})",
-                        "Base_Amount": round(base_val, 2),
-                        "GST_Amount": round(doc_gst, 2),
-                        "Source_File": pdf_name
-                    })
 
     return extracted_entries
 
@@ -652,7 +675,7 @@ def build_master_workbook(df, month_tag, invoice_entries=None):
         ws["F2"].alignment = Alignment(horizontal="right")
         ws["F2"].border = BORDER_CELL
 
-        # Filter invoice entries relevant to this marketplace (or ALL if marketplace wasn't explicitly detected in PDF)
+        # Filter invoice entries relevant to this marketplace
         mp_base = mp.split("(")[0].strip().lower()
         mp_inv_entries = [
             e for e in invoice_entries
@@ -676,7 +699,7 @@ def build_master_workbook(df, month_tag, invoice_entries=None):
                 curr_ef_row += 1
 
                 # GST line right below the entry
-                c_gst_lbl = ws.cell(row=curr_ef_row, column=5, value=f"↳ GST on {de['Label']}")
+                c_gst_lbl = ws.cell(row=curr_ef_row, column=5, value=f"↳ GST @{de.get('GST_Rate', '18%')} on {de['Label']}")
                 c_gst_amt = ws.cell(row=curr_ef_row, column=6, value=round(de["GST_Amount"]))
                 c_gst_lbl.font = FONT_GST_SUB
                 c_gst_amt.font = FONT_GST_SUB
@@ -728,7 +751,7 @@ def build_master_workbook(df, month_tag, invoice_entries=None):
                 curr_hi_row += 1
 
                 # GST line right below the Credit Note entry
-                c_gst_lbl = ws.cell(row=curr_hi_row, column=8, value=f"↳ GST on {ce['Label']}")
+                c_gst_lbl = ws.cell(row=curr_hi_row, column=8, value=f"↳ GST @{ce.get('GST_Rate', '18%')} on {ce['Label']}")
                 c_gst_amt = ws.cell(row=curr_hi_row, column=9, value=round(ce["GST_Amount"]))
                 c_gst_lbl.font = FONT_GST_SUB
                 c_gst_amt.font = FONT_GST_SUB
