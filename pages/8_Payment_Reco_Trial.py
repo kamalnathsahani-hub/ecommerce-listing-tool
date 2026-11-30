@@ -10,9 +10,9 @@ from openpyxl.utils import get_column_letter
 from openpyxl.chart import BarChart, Reference
 from openpyxl.comments import Comment
 
-st.set_page_config(page_title="Payment Reco v4.0 — True Accrual & Cash PnL Reco", layout="wide")
-st.title("📊 Universal Marketplace Payment Reconciliation (v4.0)")
-st.info("✅ Active Version: v4.0 — Accurate SPF Cost Deduction, RTO + CIR Separation, Unclawed Return Liability, Recoverable TCS/TDS & Full Marketplace Fee Audit")
+st.set_page_config(page_title="Payment Reco v5.0 — True Accrual & Cash PnL Reco", layout="wide")
+st.title("📊 Universal Marketplace Payment Reconciliation (v5.0)")
+st.info("✅ Active Version: v5.0 — Channel-wise CN/DN Invoice Entry Slots, Auto 5% GST on Delivered COGS in DN, SPF COGS Deduction & Full Fee Audit")
 
 uploaded_files = st.file_uploader(
     "Upload Order / Payment Reco File(s) — CSV, XLSX, XLS, or ZIP (Multiple files allowed)",
@@ -25,6 +25,65 @@ CHANNEL_DISPLAY_MAP = {
     "FLIPKART_POSHAX": "Flipkart (Poshax)",
     "AJIO_VRATI_FASHION_PX": "Ajio PX (Vrati)",
     "AJIO_LERIYA_FASHION_AT": "Ajio AT (Leriya)"
+}
+
+# Channel-specific DN & CN invoice line templates so you know exact invoice entries per channel
+CHANNEL_DN_CN_TEMPLATES = {
+    "Flipkart (Poshax)": {
+        "dn_rows": [
+            ("Ad Services Fee Invoice (Taxable Amt — e.g. FKRKA...)", "Flipkart monthly Tax Invoice mein se sirf 'Ad Services Fee' ka Net Taxable Value (bina IGST) yahan dalein. Shipping/Commission/Fixed/Franchise already order payout mein kat chuke hain."),
+            ("Customer Add-ons / Extra DN Invoice (Taxable Amt)", "Agar koi alag non-order Debit Note / penalty invoice ho toh uska Net Taxable Value dalein."),
+            ("Other Marketing / VFH / Misc DN (Taxable Amt)", "Koi aur Flipkart marketing ya miscellaneous DN invoice ka Net Taxable Value.")
+        ],
+        "cn_rows": [
+            ("Fee Reversal Credit Notes (Taxable Amt — e.g. FKCKA...)", "Flipkart Credit Notes (Franchise/Commission/Fixed reversal) ka total Net Taxable Value (bina IGST) yahan dalein."),
+            ("Other Manual Credit Notes (Taxable Amt)", "Koi aur Flipkart Credit Note / reimbursement jo order sheet mein 0 ho.")
+        ]
+    },
+    "Myntra (JB Fashion)": {
+        "dn_rows": [
+            ("Promotion / Marketing Charges Invoice (Taxable Amt — e.g. M27KAIN...)", "Myntra Promotion / Visibility / Ad Tax Invoice ka Net Taxable Value (bina IGST) yahan dalein."),
+            ("MFB / VFH / VFS Charges Invoice (Taxable Amt)", "Myntra MFB ya VFH/VFS invoice ka Net Taxable Value yahan dalein."),
+            ("Other Manual DN / Penalty Invoice (Taxable Amt)", "Koi aur Myntra manual Debit Note ka Net Taxable Value.")
+        ],
+        "cn_rows": [
+            ("EORS / Campaign Credit Notes (Taxable Amt — e.g. M27KACN...)", "Myntra EORS / campaign / fee reversal Credit Notes ka Net Taxable Value (bina IGST) yahan dalein."),
+            ("Other Manual Credit Notes (Taxable Amt)", "Koi aur Myntra Credit Note ka Net Taxable Value.")
+        ]
+    },
+    "Ajio PX (Vrati)": {
+        "dn_rows": [
+            ("Ajio Marketing / Visibility Invoice (Taxable Amt)", "Ajio advertising / brand visibility Tax Invoice ka Net Taxable Value (bina GST) yahan dalein."),
+            ("Ajio VFH / Logistics / Storage DN (Taxable Amt)", "Ajio VFH ya extra logistics Debit Note ka Net Taxable Value."),
+            ("Other Manual DN Invoice (Taxable Amt)", "Koi aur Ajio PX Debit Note ka Net Taxable Value.")
+        ],
+        "cn_rows": [
+            ("Ajio Fee Reversal / Claim Credit Notes (Taxable Amt)", "Ajio PX Credit Notes ka Net Taxable Value (bina GST) yahan dalein."),
+            ("Other Manual Credit Notes (Taxable Amt)", "Koi aur Ajio PX Credit Note.")
+        ]
+    },
+    "Ajio AT (Leriya)": {
+        "dn_rows": [
+            ("Ajio Marketing / Visibility Invoice (Taxable Amt)", "Ajio advertising / brand visibility Tax Invoice ka Net Taxable Value (bina GST) yahan dalein."),
+            ("Ajio VFH / Logistics / Storage DN (Taxable Amt)", "Ajio VFH ya extra logistics Debit Note ka Net Taxable Value."),
+            ("Other Manual DN Invoice (Taxable Amt)", "Koi aur Ajio AT Debit Note ka Net Taxable Value.")
+        ],
+        "cn_rows": [
+            ("Ajio Fee Reversal / Claim Credit Notes (Taxable Amt)", "Ajio AT Credit Notes ka Net Taxable Value (bina GST) yahan dalein."),
+            ("Other Manual Credit Notes (Taxable Amt)", "Koi aur Ajio AT Credit Note.")
+        ]
+    },
+    "DEFAULT": {
+        "dn_rows": [
+            ("Ad Services / Promotion Invoice (Taxable Amt)", "Marketplace Ad / Promotion Tax Invoice ka Net Taxable Value (bina GST) yahan dalein."),
+            ("VFH / VFS / MFB Charges Invoice (Taxable Amt)", "VFH / VFS / MFB invoice ka Net Taxable Value yahan dalein."),
+            ("Other Manual DN Charges (Taxable Amt)", "Koi aur non-order Debit Note ka Net Taxable Value.")
+        ],
+        "cn_rows": [
+            ("Fee / Campaign Reversal Credit Notes (Taxable Amt)", "Marketplace Credit Notes ka Net Taxable Value (bina GST) yahan dalein."),
+            ("Other Manual Credit Notes (Taxable Amt)", "Koi aur Credit Note ka Net Taxable Value.")
+        ]
+    }
 }
 
 def clean_order_info_mp(ch):
@@ -143,7 +202,6 @@ def detect_and_normalize(raw_df, source_name):
         is_cancelled = (order_st == "CANCELLED") | ((ret_type == "NONE") & (act_settle == 0) & (fwd_reco == "CANCELLED"))
         is_rto = (~is_cancelled) & (ret_type == "RTO")
         is_cir = (~is_cancelled) & (ret_type == "CIR")
-        # Include MANIFESTED and blank status in In-Transit / Active so they aren't falsely marked Delivered
         is_in_transit = (~is_cancelled) & (~is_rto) & (~is_cir) & (
             order_st.isin(["SHIPPED", "DISPATCHED", "READY_TO_SHIP", "COURIER_ALLOCATED", "CREATED", "MANIFESTED", "", "NAN", "NONE"])
         )
@@ -170,9 +228,7 @@ def detect_and_normalize(raw_df, source_name):
         norm["Effective_COGS"] = cost_price
         norm["Is_SPF"] = is_spf
         norm["Protection_Fund"] = pf_val
-        # Actual cash settled in bank on SPF orders (fees/GST already netted)
         norm["SPF_Net_Cash"] = np.where(is_spf, act_settle, 0.0)
-        # Product cost of SPF orders (wrong/missing/damaged item not returned in sellable condition)
         norm["SPF_Product_Cost"] = np.where(is_spf, cost_price, 0.0)
         norm["Loss_Initiated_Flag"] = False
 
@@ -184,7 +240,6 @@ def detect_and_normalize(raw_df, source_name):
         )
         norm["Raw_Status"] = order_st + " (" + ret_type + ")"
 
-        # Clean Return & RTO Charges (strictly excluding SPF orders so no double-deduction)
         norm["Return_Charge"] = np.where(
             is_cir & (~is_spf),
             np.where(act_settle < 0, -act_settle, np.where(act_settle > 0, np.abs(exp_settle), 0.0)),
@@ -195,7 +250,6 @@ def detect_and_normalize(raw_df, source_name):
             np.where(act_settle < 0, -act_settle, 0.0),
             0.0
         )
-        # Forward payout already received on non-SPF RTO/CIR where marketplace hasn't clawed back return yet
         norm["Unclawed_Return_Liability"] = np.where(
             (is_rto | is_cir) & (~is_spf) & (act_settle > 0),
             act_settle,
@@ -206,7 +260,6 @@ def detect_and_normalize(raw_df, source_name):
         norm["Bad_Return_Qty"] = np.where(is_spf, np.where(ret_qty > 0, ret_qty, sale_qty), 0.0)
         norm["Bad_Return_Loss"] = np.where(is_spf, cost_price, 0.0)
 
-        # Fee Breakdown Columns
         norm["Fee_Commission"] = comm_fee + ref_comm_fee
         norm["Fee_Fixed_PickPack"] = fixed_fee + pick_pack_fee + pay_coll_fee + tech_fee + plat_fee
         norm["Fee_Fwd_Shipping"] = fwd_ship_fee
@@ -452,7 +505,10 @@ def auto_fit_columns(ws, skip_cols=None, max_width=42, min_width=10, header_row=
                 max_len = max(max_len, longest_line)
         ws.column_dimensions[col_letter].width = min(max(max_len + 2.5, min_width), max_width)
 
-def build_master_workbook(df, month_tag):
+def build_master_workbook(df, month_tag, manual_entries=None):
+    if manual_entries is None:
+        manual_entries = {}
+
     wb = openpyxl.Workbook()
     default_ws = wb.active
 
@@ -463,6 +519,7 @@ def build_master_workbook(df, month_tag):
     FONT_VAL = Font(name="Calibri", size=10, color="1A202C")
     FONT_VAL_BOLD = Font(name="Calibri", size=10, bold=True, color="1A202C")
     FONT_NOTE_HINT = Font(name="Calibri", size=9, italic=True, color="4A5568")
+    FONT_INPUT_BLUE = Font(name="Calibri", size=10, bold=True, color="1E40AF")
     FONT_RED = Font(name="Calibri", size=10, bold=True, color="9B2C2C")
     FONT_AMBER = Font(name="Calibri", size=10, bold=True, color="975A16")
 
@@ -472,6 +529,7 @@ def build_master_workbook(df, month_tag):
     FILL_MINT = PatternFill(start_color="C6F6D5", end_color="C6F6D5", fill_type="solid")
     FILL_RED_SOFT = PatternFill(start_color="FED7D7", end_color="FED7D7", fill_type="solid")
     FILL_BLUE_SOFT = PatternFill(start_color="EBF8FF", end_color="EBF8FF", fill_type="solid")
+    FILL_INPUT_YELLOW = PatternFill(start_color="FEF9C3", end_color="FEF9C3", fill_type="solid")
     FILL_TOTAL = PatternFill(start_color="EDF2F7", end_color="EDF2F7", fill_type="solid")
 
     BORDER_CELL = Border(
@@ -489,7 +547,7 @@ def build_master_workbook(df, month_tag):
 
     ordered_mps = list(df["Marketplace"].unique())
 
-    # 1. CHANNEL-WISE RECO TABS (ACCURATE ACCRUAL + SPF COGS DEDUCTION)
+    # 1. CHANNEL-WISE RECO TABS
     for mp in ordered_mps:
         sub = df[df["Marketplace"] == mp].copy()
         tab_title = f"{mp} {month_tag}"[:31]
@@ -506,7 +564,6 @@ def build_master_workbook(df, month_tag):
         c_return = len(cret_rows)
         loss_cnt = len(loss_rows)
 
-        # Clean RTO & CIR Charges (excluding SPF orders)
         rto_charge = round(sub["RTO_Charge"].sum())
         non_spf_cir = cret_rows[~cret_rows["Is_SPF"]]
         neg_cir_sum = round(abs(non_spf_cir.loc[non_spf_cir["Actual_Settlement"] < 0, "Actual_Settlement"].sum()))
@@ -515,14 +572,12 @@ def build_master_workbook(df, month_tag):
         if neg_cir_sum == 0 and exp_pos_cir_sum == 0:
             exp_pos_cir_sum = round(non_spf_cir["Return_Charge"].sum())
 
-        # SPF Metrics
         spf_rows = sub[sub["Is_SPF"]]
         spf_cnt = len(spf_rows)
         pf_gross_sum = round(abs(sub["Protection_Fund"].sum()))
         spf_net_cash = round(sub["SPF_Net_Cash"].sum())
         spf_cogs_loss = round(sub["SPF_Product_Cost"].sum())
 
-        # Strictly Delivered Orders in Main PnL; In-Transit tracked separately
         del_rows = sub[sub["Status_Bucket"] == "Delivered (Success)"]
         intransit_rows = sub[sub["Status_Bucket"] == "In-Transit / Active"]
         del_only_count = len(del_rows)
@@ -535,7 +590,6 @@ def build_master_workbook(df, month_tag):
         b16_cogs = round(del_rows["Effective_COGS"].sum())
         zero_cogs_cnt = int((del_rows["Effective_COGS"] == 0).sum())
 
-        # Risk & Tax Credits
         unclawed_liability = round(sub["Unclawed_Return_Liability"].sum())
         tcs_tds_credit = round((sub["Tax_TCS"] + sub["Tax_TDS"]).sum())
         intransit_exp_payout = round(np.where(intransit_rows["Actual_Settlement"] != 0, intransit_rows["Actual_Settlement"], intransit_rows["Expected_Settlement"]).sum())
@@ -549,46 +603,82 @@ def build_master_workbook(df, month_tag):
         ws["B1"].alignment = Alignment(horizontal="center", vertical="center")
         ws["B1"].border = BORDER_BOX
 
-        # DN / Other Charges Box (E:F) — Includes auto-deducted SPF Product Cost!
-        ws["E1"] = "Other Charges & DN (Deductions)"
-        ws["E1"].font = FONT_LABEL_BOLD
+        # Get channel-specific DN & CN labels and user-entered values
+        tmpl = CHANNEL_DN_CN_TEMPLATES.get(mp, CHANNEL_DN_CN_TEMPLATES["DEFAULT"])
+        mp_manual = manual_entries.get(mp, {})
+        dn_vals = mp_manual.get("dn", [0.0, 0.0, 0.0])
+        cn_vals = mp_manual.get("cn", [0.0, 0.0])
+
+        # DN / Other Charges Box (E:F)
+        # Row 2: Auto 5% GST on Delivered COGS
+        # Row 3: Auto SPF Lost/Wrong Item Product Cost
+        # Rows 4-6: Channel-specific Invoice DN lines (Yellow highlight = enter invoice taxable amount)
+        ws["E1"] = f"DN / Other Charges — {mp}"
+        ws["E1"].font = FONT_TBL_HDR
+        ws["E1"].fill = FILL_SLATE
         ws["F1"] = "Amount (₹)"
-        ws["F1"].font = FONT_LABEL_BOLD
+        ws["F1"].font = FONT_TBL_HDR
+        ws["F1"].fill = FILL_SLATE
         ws["F1"].alignment = Alignment(horizontal="right")
 
-        ws["E2"] = f"SPF Lost / Wrong Item Product Cost ({spf_cnt} orders)"
-        ws["F2"] = spf_cogs_loss
-        ws["E3"] = "VFH / VFS Charges (Manual Entry)"
-        ws["F3"] = 0
-        ws["E4"] = "MFB Marketing Charges (Manual Entry)"
-        ws["F4"] = 0
-        ws["E5"] = "Ad Services / Other DN (Manual Entry)"
-        ws["F5"] = 0
+        ws["E2"] = "5% GST on Delivered Product Cost (COGS)"
+        ws["F2"] = "=ROUND(B16*0.05, 0)"
+        ws["F2"].comment = Comment("Delivered Product Cost (B16) par 5% purchase GST automatically calculate ho raha hai.", "Payment Reco v5.0")
 
-        # CN / SPF Box (H:I) — Uses actual net cash received on SPF orders
-        ws["H1"] = "Other CN / SPF Credits"
-        ws["H1"].font = FONT_LABEL_BOLD
+        ws["E3"] = f"SPF Lost / Wrong Item Product Cost ({spf_cnt} orders)"
+        ws["F3"] = spf_cogs_loss
+        ws["F3"].comment = Comment(f"Un {spf_cnt} SPF orders ka product cost jinka item wrong/missing/damaged aaya.", "Payment Reco v5.0")
+
+        for idx_dn, (dn_lbl, dn_tip) in enumerate(tmpl["dn_rows"], start=4):
+            ws.cell(row=idx_dn, column=5, value=dn_lbl).font = FONT_INPUT_BLUE
+            c_val = ws.cell(row=idx_dn, column=6, value=round(dn_vals[idx_dn - 4]))
+            c_val.font = FONT_INPUT_BLUE
+            c_val.fill = FILL_INPUT_YELLOW
+            c_val.comment = Comment(dn_tip, "Payment Reco v5.0")
+
+        for r_idx in range(2, 7):
+            if r_idx in [2, 3]:
+                ws.cell(row=r_idx, column=5).font = FONT_LABEL_BOLD
+                ws.cell(row=r_idx, column=6).font = FONT_VAL_BOLD
+                if r_idx == 2 or spf_cogs_loss > 0:
+                    ws.cell(row=r_idx, column=6).fill = FILL_PEACH
+            ws.cell(row=r_idx, column=5).border = BORDER_CELL
+            ws.cell(row=r_idx, column=6).border = BORDER_CELL
+            ws.cell(row=r_idx, column=6).number_format = "#,##0"
+            ws.cell(row=r_idx, column=6).alignment = Alignment(horizontal="right")
+
+        # CN / SPF Credits Box (H:I)
+        # Row 2: Auto SPF Net Settlement Received
+        # Rows 3-4: Channel-specific Credit Note lines (Yellow highlight = enter CN taxable amount)
+        ws["H1"] = f"CN / SPF Credits — {mp}"
+        ws["H1"].font = FONT_TBL_HDR
+        ws["H1"].fill = FILL_SLATE
         ws["I1"] = "Amount (₹)"
-        ws["I1"].font = FONT_LABEL_BOLD
+        ws["I1"].font = FONT_TBL_HDR
+        ws["I1"].fill = FILL_SLATE
         ws["I1"].alignment = Alignment(horizontal="right")
 
         ws["H2"] = f"SPF Net Settlement Received ({spf_cnt} orders)"
         ws["I2"] = spf_net_cash
-        ws["H3"] = "Other Credit Notes (Manual Entry)"
-        ws["I3"] = 0
+        ws["I2"].comment = Comment(f"{spf_cnt} SPF orders par bank mein settle hua actual net cash.", "Payment Reco v5.0")
 
-        for r_idx in range(2, 6):
-            ws.cell(row=r_idx, column=5).font = FONT_LABEL_BOLD if r_idx == 2 else FONT_NOTE_HINT
-            ws.cell(row=r_idx, column=6).number_format = "#,##0"
-            ws.cell(row=r_idx, column=6).border = BORDER_CELL
-            if r_idx == 2 and spf_cogs_loss > 0:
-                ws.cell(row=r_idx, column=6).fill = FILL_PEACH
-            if r_idx <= 3:
-                ws.cell(row=r_idx, column=8).font = FONT_LABEL_BOLD if r_idx == 2 else FONT_NOTE_HINT
-                ws.cell(row=r_idx, column=9).number_format = "#,##0"
-                ws.cell(row=r_idx, column=9).border = BORDER_CELL
-                if r_idx == 2 and spf_net_cash > 0:
+        for idx_cn, (cn_lbl, cn_tip) in enumerate(tmpl["cn_rows"], start=3):
+            ws.cell(row=idx_cn, column=8, value=cn_lbl).font = FONT_INPUT_BLUE
+            c_val = ws.cell(row=idx_cn, column=9, value=round(cn_vals[idx_cn - 3]))
+            c_val.font = FONT_INPUT_BLUE
+            c_val.fill = FILL_INPUT_YELLOW
+            c_val.comment = Comment(cn_tip, "Payment Reco v5.0")
+
+        for r_idx in range(2, 5):
+            if r_idx == 2:
+                ws.cell(row=r_idx, column=8).font = FONT_LABEL_BOLD
+                ws.cell(row=r_idx, column=9).font = FONT_VAL_BOLD
+                if spf_net_cash > 0:
                     ws.cell(row=r_idx, column=9).fill = FILL_MINT
+            ws.cell(row=r_idx, column=8).border = BORDER_CELL
+            ws.cell(row=r_idx, column=9).border = BORDER_CELL
+            ws.cell(row=r_idx, column=9).number_format = "#,##0"
+            ws.cell(row=r_idx, column=9).alignment = Alignment(horizontal="right")
 
         rows_spec = [
             (2, "Total Order", tot_order, None, None, "#,##0", None),
@@ -597,11 +687,11 @@ def build_master_workbook(df, month_tag):
             (5, "In-Transit / Active", in_transit_count, None, None, "#,##0",
              "Abhi transit mein hain; inka unrealized profit main PnL se alag rakha gaya hai."),
             (6, "SPF Claim Orders (Gross PF)", pf_gross_sum, spf_cnt, None, "#,##0",
-             f"B6 = Gross Protection Fund (₹{pf_gross_sum:,}), C6 = {spf_cnt} orders. Net cash received (₹{spf_net_cash:,}) I2 mein add hai aur product cost (₹{spf_cogs_loss:,}) F2 mein less hai."),
+             f"B6 = Gross Protection Fund (₹{pf_gross_sum:,}), C6 = {spf_cnt} orders. Net cash received (₹{spf_net_cash:,}) I2 mein add hai aur product cost (₹{spf_cogs_loss:,}) F3 mein less hai."),
             (7, "Loss Initiated", loss_cnt, None, None, "#,##0", None),
             (8, "C. Return", c_return, None, None, "#,##0", None),
             (9, "RTO Charge (Realized)", rto_charge, None, None, "#,##0",
-             "Negative settled non-SPF RTO orders ka total charge (ab Net Profit se properly deduct hota hai)."),
+             "Negative settled non-SPF RTO orders ka total charge."),
             (10, "C. Return Charge", neg_cir_sum, exp_pos_cir_sum, None, "#,##0",
              f"B10 = Negative settled CIR (₹{neg_cir_sum:,}). C10 = Expected return charge on {len(pos_cir_rows)} unsettled non-SPF CIR (₹{exp_pos_cir_sum:,})."),
             (11, "Per order return charge", "=IFERROR(ROUND((B9+B10+C10)/B8, 2), 0)", None, None, "#,##0.00", None),
@@ -611,16 +701,16 @@ def build_master_workbook(df, month_tag):
             (15, "Delivered Order Payout", b15_actual_pay, c15_exp_pay, None, "#,##0",
              f"B15 = Settled Actual Payout (₹{b15_actual_pay:,}). C15 = Expected Payout for {len(zero_act_del)} unpaid/disputed delivered orders (₹{c15_exp_pay:,})."),
             (16, "Delivered Product Cost (COGS)", b16_cogs, None, None, "#,##0",
-             f"Delivered orders ka total COGS ({zero_cogs_cnt} orders me Cost Price 0 mili)."),
+             f"Delivered orders ka base COGS ({zero_cogs_cnt} orders me Cost Price 0 mili). Is par 5% GST cell F2 mein auto-calculated hai."),
             (17, "Return Burden / Delivered Order", "=IFERROR(ROUND((B9+B10+C10)/B14, 2), 0)", None, None, "#,##0.00", None),
             (19, "Gross Profit (Delivered)", "=ROUND(B15+C15-B16, 0)", None, None, "#,##0",
-             "Delivered Payout (B15+C15) minus Delivered COGS (B16). SPF CN aur SPF COGS neeche adjust hain."),
+             "Delivered Payout (B15+C15) minus Base Delivered COGS (B16)."),
             (20, "Less: C. Return Charge", "=ROUND(B10+C10, 0)", None, FILL_PEACH, "#,##0", None),
             (21, "Less: RTO Charge", "=ROUND(B9, 0)", None, FILL_PEACH, "#,##0", None),
-            (22, "Less: DN / Other Charges (incl. SPF Cost)", "=ROUND(SUM(F2:F20), 0)", None, FILL_PEACH, "#,##0",
-             "Includes SPF Lost/Wrong Return Product Cost (F2) + manual DN/VFH/MFB charges."),
-            (24, "Add: CN / SPF Net Settlement", "=ROUND(SUM(I2:I20), 0)", None, FILL_MINT, "#,##0",
-             "Includes actual bank settlement received on SPF orders (I2) + manual credit notes."),
+            (22, "Less: Total DN (5% COGS GST + SPF Cost + Invoices)", "=ROUND(SUM(F2:F20), 0)", None, FILL_PEACH, "#,##0",
+             "F2 (5% GST on Delivered COGS) + F3 (SPF Product Cost) + F4:F6 (Channel Invoice DN entries)."),
+            (24, "Add: Total CN (SPF Cash + Credit Note Invoices)", "=ROUND(SUM(I2:I20), 0)", None, FILL_MINT, "#,##0",
+             "I2 (SPF Net Cash Received) + I3:I4 (Channel Credit Note Invoice entries)."),
             (25, "True Net Profit (Delivered)", "=ROUND(B19-B20-B21-B22+B24, 0)", None, None, "#,##0", None),
             (27, "True Net Profit / Delivered Order", "=IFERROR(ROUND(B25/B14, 2), 0)", None, None, "#,##0.00", None),
             (29, "Info: Recoverable TCS + TDS Credit", tcs_tds_credit, None, FILL_BLUE_SOFT, "#,##0",
@@ -652,7 +742,7 @@ def build_master_workbook(df, month_tag):
                 c_c.border = BORDER_CELL
 
             if note_txt:
-                c_b.comment = Comment(note_txt, "Payment Reco v4.0")
+                c_b.comment = Comment(note_txt, "Payment Reco v5.0")
 
         # Right-side Risk & Pipeline Box (K:L)
         ws["K1"] = "CASH RISK & PIPELINE AUDIT"
@@ -703,25 +793,27 @@ def build_master_workbook(df, month_tag):
                     max_len = max(max_len, len(val))
             ws.column_dimensions[col_letter].width = max(max_len + 2.5, 11)
 
-    # 2. ALL CHANNELS SUMMARY TAB
+    # 2. ALL CHANNELS SUMMARY TAB (Linked dynamically to Channel Tabs for DN & CN!)
     ws_exec = wb.create_sheet(title="All Channels Summary")
     ws_exec.views.sheetView[0].showGridLines = True
     ws_exec["A1"] = f"CONSOLIDATED MARKETPLACE PAYMENT RECO & TRUE PNL ({month_tag.upper()})"
     ws_exec["A1"].font = FONT_SHEET_TITLE
-    ws_exec["A2"] = "True Delivered Net Profit (incl. SPF COGS Deduction), Total Marketplace Fees, Unclawed Return Liability & Recoverable TCS/TDS"
+    ws_exec["A2"] = "Includes 5% GST on Delivered COGS, SPF Cost Adjustment, Manual Invoice DN/CN & Full Marketplace Fee Audit"
     ws_exec["A2"].font = FONT_NOTE_HINT
 
     exec_headers = [
         "Marketplace", "Total Orders", "Delivered (Success)", "In-Transit / Active",
         "Cancelled", "RTO", "C. Return", "Return %",
-        "Delivered Gross Sale (₹)", "Delivered Net Payout (₹)", "Delivered Product Cost (₹)",
-        "C. Return Charges (₹)", "RTO Charges (₹)", "SPF Net Cash (₹)", "SPF Product Cost (₹)",
-        "Total Marketplace Fees & Shipping (₹)", "Return Charge / Delivered (₹)",
+        "Delivered Gross Sale (₹)", "Delivered Net Payout (₹)", "Delivered Base COGS (₹)",
+        "5% GST on Delivered COGS (₹)", "C. Return Charges (₹)", "RTO Charges (₹)",
+        "SPF Net Cash (₹)", "SPF Product Cost (₹)",
+        "Manual Invoice DN (₹)", "Manual Invoice CN (₹)",
+        "Total Marketplace Fees & Shipping (₹)",
         "True Delivered Net Profit (₹)", "Net Profit / Delivered (₹)",
         "Unpaid / Disputed Orders", "Pending Payout Amount (₹)",
         "Unclawed Return Liability (₹)", "Recoverable TCS+TDS (₹)"
     ]
-    ws_exec.row_dimensions[4].height = 30
+    ws_exec.row_dimensions[4].height = 32
     for c, h in enumerate(exec_headers, start=1):
         cell = ws_exec.cell(row=4, column=c, value=h)
         cell.fill = FILL_NAVY
@@ -731,6 +823,7 @@ def build_master_workbook(df, month_tag):
 
     for r_i, mp in enumerate(ordered_mps, start=5):
         sub = df[df["Marketplace"] == mp]
+        tab_title = f"{mp} {month_tag}"[:31]
         del_s = sub[sub["Status_Bucket"] == "Delivered (Success)"]
         act_s = sub[sub["Status_Bucket"] == "In-Transit / Active"]
         can_cnt = int((sub["Status_Bucket"] == "Cancelled").sum())
@@ -750,54 +843,55 @@ def build_master_workbook(df, month_tag):
         unclawed = round(sub["Unclawed_Return_Liability"].sum())
         tcs_tds = round((sub["Tax_TCS"] + sub["Tax_TDS"]).sum())
 
+        # Link Manual DN (F4:F6) and Manual CN (I3:I4) directly from each channel tab so editing yellow cells updates Summary!
         vals = [
             mp, len(sub), len(del_s), len(act_s), can_cnt, rto_cnt, ret_cnt,
             f"=IFERROR((F{r_i}+G{r_i})/(B{r_i}-E{r_i}), 0)",
             round(del_s["Gross_Sale"].sum()), del_payout, round(del_s["Effective_COGS"].sum()),
-            ret_chg, rto_chg, spf_cash, spf_cost, tot_mp_fees,
-            f"=IFERROR(ROUND((L{r_i}+M{r_i})/C{r_i}, 2), 0)",
-            f"=J{r_i}-K{r_i}-L{r_i}-M{r_i}+N{r_i}-O{r_i}",
-            f"=IFERROR(ROUND(R{r_i}/C{r_i}, 0), 0)",
+            f"=ROUND(K{r_i}*0.05, 0)",
+            ret_chg, rto_chg, spf_cash, spf_cost,
+            f"=SUM('{tab_title}'!F4:F6)",
+            f"=SUM('{tab_title}'!I3:I4)",
+            tot_mp_fees,
+            f"=J{r_i}-K{r_i}-L{r_i}-M{r_i}-N{r_i}+O{r_i}-P{r_i}-Q{r_i}+R{r_i}",
+            f"=IFERROR(ROUND(T{r_i}/C{r_i}, 0), 0)",
             int(del_s["Is_Unpaid_Delivered"].sum()),
             round(del_s.loc[del_s["Is_Unpaid_Delivered"], "Pending_Payout_Amt"].sum()),
             unclawed, tcs_tds
         ]
         for c_i, v in enumerate(vals, start=1):
             cell = ws_exec.cell(row=r_i, column=c_i, value=v)
-            cell.font = FONT_LABEL_BOLD if c_i == 1 else FONT_VAL
+            cell.font = FONT_LABEL_BOLD if c_i in [1, 20] else FONT_VAL
             cell.border = BORDER_CELL
-            if c_i in [2, 3, 4, 5, 6, 7, 20]:
+            if c_i in [2, 3, 4, 5, 6, 7, 22]:
                 cell.number_format = "#,##0"
             elif c_i == 8:
                 cell.number_format = "0.0%"
-            elif c_i == 17:
-                cell.number_format = "₹#,##0.00"
             elif c_i >= 9:
                 cell.number_format = "₹#,##0"
+            if c_i == 20:
+                cell.fill = FILL_MINT
 
     last_mp_row = 4 + len(ordered_mps)
     tot_row = last_mp_row + 1
     ws_exec.cell(row=tot_row, column=1, value="TOTAL").font = FONT_LABEL_BOLD
     ws_exec.cell(row=tot_row, column=1).fill = FILL_TOTAL
     ws_exec.cell(row=tot_row, column=1).border = BORDER_CELL
-    for c_i in range(2, 24):
+    for c_i in range(2, 26):
         col_l = get_column_letter(c_i)
         cell = ws_exec.cell(row=tot_row, column=c_i)
         if c_i == 8:
             cell.value = f"=IFERROR((F{tot_row}+G{tot_row})/(B{tot_row}-E{tot_row}), 0)"
             cell.number_format = "0.0%"
-        elif c_i == 17:
-            cell.value = f"=IFERROR(ROUND((L{tot_row}+M{tot_row})/C{tot_row}, 2), 0)"
-            cell.number_format = "₹#,##0.00"
-        elif c_i == 18:
-            cell.value = f"=J{tot_row}-K{tot_row}-L{tot_row}-M{tot_row}+N{tot_row}-O{tot_row}"
+        elif c_i == 20:
+            cell.value = f"=J{tot_row}-K{tot_row}-L{tot_row}-M{tot_row}-N{tot_row}+O{tot_row}-P{tot_row}-Q{tot_row}+R{tot_row}"
             cell.number_format = "₹#,##0"
-        elif c_i == 19:
-            cell.value = f"=IFERROR(ROUND(R{tot_row}/C{tot_row}, 0), 0)"
+        elif c_i == 21:
+            cell.value = f"=IFERROR(ROUND(T{tot_row}/C{tot_row}, 0), 0)"
             cell.number_format = "₹#,##0"
         else:
             cell.value = f"=SUM({col_l}5:{col_l}{last_mp_row})"
-            cell.number_format = "#,##0" if c_i in [2, 3, 4, 5, 6, 7, 20] else "₹#,##0"
+            cell.number_format = "#,##0" if c_i in [2, 3, 4, 5, 6, 7, 22] else "₹#,##0"
         cell.font = FONT_VAL_BOLD
         cell.fill = FILL_TOTAL
         cell.border = BORDER_CELL
@@ -818,23 +912,24 @@ def build_master_workbook(df, month_tag):
 
     auto_fit_columns(ws_exec, max_width=28, min_width=13, header_row=4)
 
-    # 3. NEW TAB: MARKETPLACE CHARGES & FEE AUDIT
+    # 3. MARKETPLACE CHARGES & FEE AUDIT TAB
     ws_fees = wb.create_sheet(title="Marketplace Charges & Fee Audit")
     ws_fees.views.sheetView[0].showGridLines = True
-    ws_fees["A1"] = f"MARKETPLACE CHARGES, SHIPPING, GTA & TAX DEDUCTIONS AUDIT ({month_tag.upper()})"
+    ws_fees["A1"] = f"MARKETPLACE CHARGES, SHIPPING, GTA, INVOICE DN/CN & TAX AUDIT ({month_tag.upper()})"
     ws_fees["A1"].font = FONT_SHEET_TITLE
-    ws_fees["A2"] = "Har Marketplace ne Commission, Fixed Fee, Shipping, GTA, Offer aur GST mein kitna charge kaata — Ek Jagah Complete Summary"
+    ws_fees["A2"] = "Order-level Fees + Manual Invoice DN/CN + Recoverable TCS/TDS Credit — Sabhi Charges Ek Jagah"
     ws_fees["A2"].font = FONT_NOTE_HINT
 
     fee_headers = [
         "Marketplace", "Total Orders", "Delivered Orders", "Delivered Gross Sale (₹)",
         "Commission Fee (₹)", "Fixed / Closing / Tech Fee (₹)", "Forward Shipping (₹)",
         "Reverse Shipping (₹)", "GTA Charges (₹)", "Offer / Discount Adj (₹)",
-        "Marketing / Royalty Fee (₹)", "GST on Fees (₹)",
-        "Total Marketplace Deductions (₹)", "Fee % of Delivered Sale",
+        "Marketing / Royalty Fee (₹)", "GST on Order Fees (₹)",
+        "Total Order-Level Fees (₹)", "Manual Invoice DN (₹)", "Manual Invoice CN (₹)",
+        "Net Total Marketplace Charges (₹)", "Net Fee % of Delivered Sale",
         "TCS Collected (₹)", "TDS Deducted (₹)", "Total Recoverable Tax Credit (₹)"
     ]
-    ws_fees.row_dimensions[4].height = 30
+    ws_fees.row_dimensions[4].height = 32
     for c, h in enumerate(fee_headers, start=1):
         cell = ws_fees.cell(row=4, column=c, value=h)
         cell.fill = FILL_NAVY
@@ -844,6 +939,7 @@ def build_master_workbook(df, month_tag):
 
     for r_i, mp in enumerate(ordered_mps, start=5):
         sub = df[df["Marketplace"] == mp]
+        tab_title = f"{mp} {month_tag}"[:31]
         del_s = sub[sub["Status_Bucket"] == "Delivered (Success)"]
         f_vals = [
             mp,
@@ -859,35 +955,38 @@ def build_master_workbook(df, month_tag):
             round(sub["Fee_Marketing_Royalty"].sum()),
             round(sub["Fee_GST_On_Fees"].sum()),
             f"=SUM(E{r_i}:L{r_i})",
-            f"=IFERROR(M{r_i}/D{r_i}, 0)",
+            f"=SUM('{tab_title}'!F4:F6)",
+            f"=SUM('{tab_title}'!I3:I4)",
+            f"=M{r_i}+N{r_i}-O{r_i}",
+            f"=IFERROR(P{r_i}/D{r_i}, 0)",
             round(sub["Tax_TCS"].sum()),
             round(sub["Tax_TDS"].sum()),
-            f"=O{r_i}+P{r_i}"
+            f"=R{r_i}+S{r_i}"
         ]
         for c_i, v in enumerate(f_vals, start=1):
             cell = ws_fees.cell(row=r_i, column=c_i, value=v)
-            cell.font = FONT_LABEL_BOLD if c_i in [1, 13, 17] else FONT_VAL
+            cell.font = FONT_LABEL_BOLD if c_i in [1, 13, 16, 20] else FONT_VAL
             cell.border = BORDER_CELL
             if c_i in [2, 3]:
                 cell.number_format = "#,##0"
-            elif c_i == 14:
+            elif c_i == 17:
                 cell.number_format = "0.0%"
             elif c_i >= 4:
                 cell.number_format = "₹#,##0"
-            if c_i == 13:
+            if c_i == 16:
                 cell.fill = FILL_PEACH
-            elif c_i == 17:
+            elif c_i == 20:
                 cell.fill = FILL_BLUE_SOFT
 
     f_tot_row = 5 + len(ordered_mps)
     ws_fees.cell(row=f_tot_row, column=1, value="TOTAL").font = FONT_LABEL_BOLD
     ws_fees.cell(row=f_tot_row, column=1).fill = FILL_TOTAL
     ws_fees.cell(row=f_tot_row, column=1).border = BORDER_CELL
-    for c_i in range(2, 18):
+    for c_i in range(2, 21):
         col_l = get_column_letter(c_i)
         cell = ws_fees.cell(row=f_tot_row, column=c_i)
-        if c_i == 14:
-            cell.value = f"=IFERROR(M{f_tot_row}/D{f_tot_row}, 0)"
+        if c_i == 17:
+            cell.value = f"=IFERROR(P{f_tot_row}/D{f_tot_row}, 0)"
             cell.number_format = "0.0%"
         else:
             cell.value = f"=SUM({col_l}5:{col_l}{f_tot_row - 1})"
@@ -898,12 +997,12 @@ def build_master_workbook(df, month_tag):
 
     auto_fit_columns(ws_fees, max_width=26, min_width=13, header_row=4)
 
-    # 4. SKU PRICING & RETURN ACTIONS TAB
+    # 4. SKU PRICING & RETURN ACTIONS TAB (Includes 5% GST on Delivered COGS!)
     ws_sku = wb.create_sheet(title="SKU Pricing & Return Actions")
     ws_sku.views.sheetView[0].showGridLines = True
-    ws_sku["A1"] = "SKU PROFITABILITY, HIGH-RETURN & PRICE HIKE ACTION REPORT"
+    ws_sku["A1"] = "SKU PROFITABILITY (INCL. 5% COGS GST), HIGH-RETURN & PRICE HIKE ACTION REPORT"
     ws_sku["A1"].font = FONT_SHEET_TITLE
-    ws_sku["A2"] = "Loss-making & High-return (40%+) SKUs sorted at the top with Suggested Selling Price (₹)"
+    ws_sku["A2"] = "Unit COGS includes 5% purchase GST; Loss-making & High-return (40%+) SKUs sorted at the top"
     ws_sku["A2"].font = FONT_NOTE_HINT
 
     sku_grp = df.groupby(["Marketplace", "Parent_Style", "SKU_Code", "Product_Name"]).agg(
@@ -913,6 +1012,7 @@ def build_master_workbook(df, month_tag):
         Cancelled=("Status_Bucket", lambda x: x.isin(["Cancelled", "RTO"]).sum()),
         Unit_COGS=("Unit_COGS", "max"),
         Avg_Price=("Gross_Sale", "mean"),
+        Del_COGS=("Effective_COGS", lambda s: s[df.loc[s.index, "Status_Bucket"] == "Delivered (Success)"].sum()),
         Del_Profit=("Delivered_Profit", "sum"),
         Ret_Charges=("Return_Charge", "sum"),
         RTO_Charges=("RTO_Charge", "sum"),
@@ -922,12 +1022,17 @@ def build_master_workbook(df, month_tag):
 
     sku_grp["Closed"] = sku_grp["Delivered"] + sku_grp["Returns"]
     sku_grp["Return_Rate"] = np.where(sku_grp["Closed"] > 0, sku_grp["Returns"] / sku_grp["Closed"], 0.0)
+    sku_grp["Unit_COGS_Incl_GST"] = sku_grp["Unit_COGS"] * 1.05
+    sku_grp["Del_COGS_GST_5pct"] = sku_grp["Del_COGS"] * 0.05
     sku_grp["SPF_Net_Impact"] = sku_grp["SPF_Net_Cash"] - sku_grp["SPF_Cost"]
-    sku_grp["Net_Profit"] = sku_grp["Del_Profit"] - sku_grp["Ret_Charges"] - sku_grp["RTO_Charges"] + sku_grp["SPF_Net_Impact"]
+    sku_grp["Net_Profit"] = (
+        sku_grp["Del_Profit"] - sku_grp["Del_COGS_GST_5pct"] -
+        sku_grp["Ret_Charges"] - sku_grp["RTO_Charges"] + sku_grp["SPF_Net_Impact"]
+    )
 
     def sku_action(row):
         if row["Net_Profit"] < 0:
-            return "🔴 LOSS — Increase Price & Audit", round(max(row["Avg_Price"] + 70, row["Unit_COGS"] * 1.65), -1) - 1
+            return "🔴 LOSS — Increase Price & Audit", round(max(row["Avg_Price"] + 70, row["Unit_COGS_Incl_GST"] * 1.65), -1) - 1
         elif row["Closed"] >= 5 and row["Return_Rate"] >= 0.40:
             return "🟠 HIGH RETURN (40%+) — Size/Quality Check", round(row["Avg_Price"] + 40, -1) - 1
         elif row["Delivered"] > 0 and (row["Net_Profit"] / row["Delivered"]) < 140:
@@ -945,10 +1050,10 @@ def build_master_workbook(df, month_tag):
     sku_headers = [
         "Recommended Action", "Marketplace", "Parent Style", "SKU Code", "Product Name",
         "Total Orders", "Delivered", "Returns", "Cancelled/RTO", "Return Rate (%)",
-        "Unit COGS (₹)", "Current Avg Price (₹)", "Suggested Price (₹)",
-        "Delivered Profit (₹)", "CIR + RTO Charges (₹)", "SPF Net (Cash - Cost) (₹)", "True Net Profit (₹)"
+        "Unit COGS + 5% GST (₹)", "Current Avg Price (₹)", "Suggested Price (₹)",
+        "Delivered Profit (after 5% GST) (₹)", "CIR + RTO Charges (₹)", "SPF Net (Cash - Cost) (₹)", "True Net Profit (₹)"
     ]
-    ws_sku.row_dimensions[4].height = 26
+    ws_sku.row_dimensions[4].height = 28
     for c, h in enumerate(sku_headers, start=1):
         cell = ws_sku.cell(row=4, column=c, value=h)
         cell.fill = FILL_NAVY
@@ -956,11 +1061,13 @@ def build_master_workbook(df, month_tag):
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = BORDER_CELL
 
+    sku_grp["Del_Profit_After_GST"] = sku_grp["Del_Profit"] - sku_grp["Del_COGS_GST_5pct"]
     sku_grp["Total_Ret_RTO_Chg"] = sku_grp["Ret_Charges"] + sku_grp["RTO_Charges"]
     cols_sku = [
         "Action", "Marketplace", "Parent_Style", "SKU_Code", "Product_Name",
         "Total_Orders", "Delivered", "Returns", "Cancelled", "Return_Rate",
-        "Unit_COGS", "Avg_Price", "Suggested_Price", "Del_Profit", "Total_Ret_RTO_Chg", "SPF_Net_Impact", "Net_Profit"
+        "Unit_COGS_Incl_GST", "Avg_Price", "Suggested_Price", "Del_Profit_After_GST",
+        "Total_Ret_RTO_Chg", "SPF_Net_Impact", "Net_Profit"
     ]
 
     for r_i, row in enumerate(sku_grp[cols_sku].itertuples(index=False), start=5):
@@ -1237,14 +1344,36 @@ if uploaded_files:
     df = pd.concat(all_norms, ignore_index=True)
     st.caption("Detected Files: " + " | ".join(detected_types))
 
+    ordered_mps_ui = list(df["Marketplace"].unique())
+
+    # Optional UI inputs to enter channel-wise DN & CN Invoice Taxable Amounts before generating Excel
+    manual_entries = {}
+    with st.expander("🧾 Optional: Enter Channel-Wise Non-Order Invoice DN & Credit Note (CN) Taxable Amounts", expanded=True):
+        st.caption("Yahan jo Taxable Amount dalenge woh Excel ke yellow DN/CN cells mein pre-fill ho jayega (aap Excel mein bhi directly edit kar sakte hain).")
+        for mp in ordered_mps_ui:
+            tmpl = CHANNEL_DN_CN_TEMPLATES.get(mp, CHANNEL_DN_CN_TEMPLATES["DEFAULT"])
+            st.markdown(f"**{mp}**")
+            c_dn, c_cn = st.columns(2)
+            dn_list = []
+            cn_list = []
+            with c_dn:
+                for i, (lbl, _) in enumerate(tmpl["dn_rows"]):
+                    val = st.number_input(f"DN: {lbl}", min_value=0.0, value=0.0, step=100.0, key=f"dn_{mp}_{i}")
+                    dn_list.append(val)
+            with c_cn:
+                for i, (lbl, _) in enumerate(tmpl["cn_rows"]):
+                    val = st.number_input(f"CN: {lbl}", min_value=0.0, value=0.0, step=100.0, key=f"cn_{mp}_{i}")
+                    cn_list.append(val)
+            manual_entries[mp] = {"dn": dn_list, "cn": cn_list}
+
     month_tag = detect_month_tag(df)
-    excel_bytes, ordered_mps = build_master_workbook(df, month_tag)
+    excel_bytes, ordered_mps = build_master_workbook(df, month_tag, manual_entries=manual_entries)
 
     st.success(f"✅ True PnL Master Workbook Ready! ({len(ordered_mps)} Channel RECO Tabs + 6 Action & Fee Audit Reports in 1 Excel)")
     st.download_button(
-        label=f"⬇️ Download Master Payment Reco Excel (Marketplace_Payment_Reco_Master_{month_tag}_v4.xlsx)",
+        label=f"⬇️ Download Master Payment Reco Excel (Marketplace_Payment_Reco_Master_{month_tag}_v5.xlsx)",
         data=excel_bytes,
-        file_name=f"Marketplace_Payment_Reco_Master_{month_tag}_v4.xlsx",
+        file_name=f"Marketplace_Payment_Reco_Master_{month_tag}_v5.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary"
     )
@@ -1260,10 +1389,14 @@ if uploaded_files:
 
         denom = len(grp) - len(c)
         del_pay = np.where(d["Actual_Settlement"] != 0, d["Actual_Settlement"], d["Expected_Settlement"]).sum()
+        del_cogs = d["Effective_COGS"].sum()
+        cogs_gst_5 = del_cogs * 0.05
         ret_chg = grp["Return_Charge"].sum()
         rto_chg = grp["RTO_Charge"].sum()
         spf_net = grp["SPF_Net_Cash"].sum() - grp["SPF_Product_Cost"].sum()
-        net_prof = del_pay - d["Effective_COGS"].sum() - ret_chg - rto_chg + spf_net
+        man_dn = sum(manual_entries.get(mp, {}).get("dn", [0.0]))
+        man_cn = sum(manual_entries.get(mp, {}).get("cn", [0.0]))
+        net_prof = del_pay - del_cogs - cogs_gst_5 - ret_chg - rto_chg + spf_net - man_dn + man_cn
         unclawed = grp["Unclawed_Return_Liability"].sum()
         tcs_tds = (grp["Tax_TCS"] + grp["Tax_TDS"]).sum()
 
@@ -1277,9 +1410,12 @@ if uploaded_files:
             "C. Return": len(ret),
             "Return %": round(((len(rto) + len(ret)) / denom * 100) if denom > 0 else 0, 1),
             "Delivered Payout (₹)": round(del_pay, 2),
-            "Delivered Cost (₹)": round(d["Effective_COGS"].sum(), 2),
+            "Delivered COGS (₹)": round(del_cogs, 2),
+            "5% GST on COGS (₹)": round(cogs_gst_5, 2),
             "CIR + RTO Charges (₹)": round(ret_chg + rto_chg, 2),
             "SPF Net (Cash-Cost) (₹)": round(spf_net, 2),
+            "Manual DN (₹)": round(man_dn, 2),
+            "Manual CN (₹)": round(man_cn, 2),
             "True Net Profit (₹)": round(net_prof, 2),
             "Unclawed Return Risk (₹)": round(unclawed, 2),
             "Recoverable TCS+TDS (₹)": round(tcs_tds, 2)
@@ -1294,6 +1430,7 @@ if uploaded_files:
         Returns=("Status_Bucket", lambda x: (x == "Customer Return").sum()),
         Unit_COGS=("Unit_COGS", "max"),
         Avg_Price=("Gross_Sale", "mean"),
+        Del_COGS=("Effective_COGS", lambda s: s[df.loc[s.index, "Status_Bucket"] == "Delivered (Success)"].sum()),
         Del_Profit=("Delivered_Profit", "sum"),
         Ret_Charges=("Return_Charge", "sum"),
         RTO_Charges=("RTO_Charge", "sum"),
@@ -1305,11 +1442,12 @@ if uploaded_files:
         (sku_prev["Returns"] / (sku_prev["Delivered"] + sku_prev["Returns"])) * 100, 0
     ).round(1)
     sku_prev["Net Profit (₹)"] = (
-        sku_prev["Del_Profit"] - sku_prev["Ret_Charges"] - sku_prev["RTO_Charges"] + sku_prev["SPF_Net"] - sku_prev["SPF_Cost"]
+        sku_prev["Del_Profit"] - (sku_prev["Del_COGS"] * 0.05) -
+        sku_prev["Ret_Charges"] - sku_prev["RTO_Charges"] + sku_prev["SPF_Net"] - sku_prev["SPF_Cost"]
     ).round(2)
     sku_prev["Suggested Price (₹)"] = np.where(
         sku_prev["Net Profit (₹)"] < 0,
-        np.maximum(sku_prev["Avg_Price"] + 70, sku_prev["Unit_COGS"] * 1.65).round(-1) - 1,
+        np.maximum(sku_prev["Avg_Price"] + 70, (sku_prev["Unit_COGS"] * 1.05) * 1.65).round(-1) - 1,
         np.where(sku_prev["Return %"] >= 40, (sku_prev["Avg_Price"] + 40).round(-1) - 1, sku_prev["Avg_Price"].round(0))
     )
     sku_prev["Action"] = np.where(
