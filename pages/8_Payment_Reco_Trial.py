@@ -24,8 +24,8 @@ except ImportError:
     except Exception:
         PDF_SUPPORT = False
 
-st.set_page_config(page_title="Payment Reco v4.0 — Universal Multi-Format & Invoice Reco", layout="wide")
-st.title("📊 Universal Marketplace Payment Reconciliation (v4.0)")
+st.set_page_config(page_title="Payment Reco v4.1 — Universal Multi-Format & Invoice Reco", layout="wide")
+st.title("📊 Universal Marketplace Payment Reconciliation (v4.1)")
 st.info("✅ Supports: (1) Order Info CSV/ZIP, (2) Forward Return Payment Reco CSV, (3) Snapdeal Settlement + (4) Marketplace Tax Invoices / Credit Notes PDF & ZIP")
 
 col_up1, col_up2 = st.columns(2)
@@ -93,7 +93,7 @@ def get_return_action_plan(reason_str, ret_rate_pct):
             return "🔍 High Return Audit: Top return comments/remarks check karke listing title, size chart aur packaging improve karein"
         return "✅ Monitor: Return comments/settlement status track karein aur size chart accurate rakhein"
 
-# --- INVOICE PDF / ZIP EXTRACTOR ---
+# --- INVOICE PDF / ZIP EXTRACTOR (PIPE-FREE UNIVERSAL PARSER) ---
 def extract_text_from_pdf_bytes(pdf_bytes):
     if not PDF_SUPPORT:
         return ""
@@ -105,9 +105,9 @@ def extract_text_from_pdf_bytes(pdf_bytes):
 
 def detect_invoice_marketplace(text, filename):
     combined = (text + " " + filename).lower()
-    if "myntra" in combined or "jbfashion" in combined or "jb fashion" in combined:
+    if "myntra" in combined or "jbfashion" in combined or "jb fashion" in combined or "m27ka" in combined:
         return "Myntra"
-    if "flipkart" in combined or "poshax" in combined:
+    if "flipkart" in combined or "poshax" in combined or "fkrka" in combined or "fkcka" in combined:
         return "Flipkart"
     if "ajio" in combined or "reliance retail" in combined or "leriya" in combined or "vrati" in combined:
         return "Ajio"
@@ -121,10 +121,12 @@ def detect_invoice_marketplace(text, filename):
 
 def parse_invoice_documents(inv_files):
     """
-    Exact parser for Flipkart & Myntra Tax Invoices and Credit Notes:
-    - Ignores regular settlement fees (Shipping, Commission, Fixed, Cancellation, Collection).
-    - Extracts Ad Services Fee, Promotion Charges, Franchise Fee, Customer Add-ons Recovery, EORS CN, etc.
-    - Separates Base Taxable Value & exact 18% GST (IGST / CGST+SGST) right underneath each entry.
+    Universal parser for Flipkart, Myntra, Ajio, Amazon PDFs (works without '|' table separators):
+    - Splits PDF text into SAC blocks (99xxxx) so multi-line descriptions like
+      'Customer Add-ons Amount Recovery' or 'EORS28thto 14th June V7CN SI' stay intact.
+    - Ignores regular order-level deductions (Shipping Fee, Commission Fee, Fixed Fee, Cancellation Fee, Collection Fee).
+    - Extracts Extra Charges (Ad Services, Franchise Fee, Promotion Charges, Customer Add-ons, EORS CN, etc.)
+      along with exact Base Taxable Value & GST Amount.
     """
     extracted_entries = []
     if not inv_files or not PDF_SUPPORT:
@@ -143,7 +145,6 @@ def parse_invoice_documents(inv_files):
         elif fname.lower().endswith(".pdf"):
             pdf_items.append((fname, f_obj.read()))
 
-    # Regular fees already settled in Order Payment Reco (Ignore these)
     IGNORE_KEYWORDS = [
         "shipping fee", "shipping charge", "forward shipping", "reverse shipping",
         "commission fee", "commission", "fixed fee", "closing fee",
@@ -167,102 +168,93 @@ def parse_invoice_documents(inv_files):
         )
         doc_type = "CREDIT_NOTE" if is_credit_note else "DEBIT_NOTE"
 
-        # Extract Document / Invoice / CN Number
+        # Extract Invoice / Credit Note Number
         inv_match = re.search(
-            r"(?:Credit Note #|Invoice #|Invoice No|Credit Note No)\s*[:\-]?\s*([A-Z0-9\-\/]{6,25})",
+            r"(?:Credit Note\s*#|Invoice\s*#|Invoice\s*No|Credit Note\s*No)\s*[:\-]?\s*([A-Z0-9\-\/]{6,25})",
             text,
             re.IGNORECASE
         )
         if inv_match:
             doc_no = inv_match.group(1).strip()
         else:
-            fn_match = re.search(r"([A-Z0-9]{6,}[-_]?\d+)", pdf_name.split("/")[-1])
-            doc_no = fn_match.group(1) if fn_match else pdf_name.split("/")[-1][:16]
+            fn_match = re.search(r"((?:FKRKA|FKCKA|M27KAIN|M27KACN)[A-Z0-9\-]*)", text + " " + pdf_name, re.IGNORECASE)
+            doc_no = fn_match.group(1) if fn_match else pdf_name.split("/")[-1][:18]
 
-        # Clean lines for structured row extraction
-        clean_lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
-        flat_text = " | ".join(clean_lines)
+        # Normalize whitespace into single space string (no '|' assumptions)
+        norm_text = re.sub(r"\s+", " ", text)
 
+        # Split text at every 6-digit SAC code starting with 99 (e.g., 997336, 998365, 996211, 998599)
+        sac_splits = re.split(r"(?=\b99\d{4}\b)", norm_text)
         found_items = []
 
-        # --- PATTERN A: FLIPKART TABLE FORMAT ---
-        # Format: <6-digit SAC> | <Description> | <Taxable> | <Rate e.g. 18.0> | <IGST Amt> | <Total>
-        fk_pattern = re.finditer(
-            r"\b(99\d{4})\b\s*\|\s*([^|]+?)\s*\|\s*([\d,]+\.\d{2})\s*\|\s*(\d+(?:\.\d+)?)\s*\|\s*([\d,]+\.\d{2})\s*\|\s*([\d,]+\.\d{2})",
-            flat_text
-        )
-        for m in fk_pattern:
-            sac, desc, taxable_s, rate_s, gst_s, total_s = m.groups()
-            desc_clean = desc.strip()
-            desc_low = desc_clean.lower()
+        for chunk in sac_splits:
+            m_sac = re.match(r"^\b(99\d{4})\b\s+(.*)", chunk)
+            if not m_sac:
+                continue
+            sac_code, body = m_sac.groups()
+            # Cut off at "Total" row so grand total doesn't bleed into the last item
+            body = re.split(r"\bTotal\b", body, maxsplit=1)[0]
 
-            if any(ig in desc_low for ig in IGNORE_KEYWORDS):
+            # Extract description (all text before the first number / "Rs")
+            desc_m = re.match(r"^(.*?)(?=\bRs\.?\s*\d|\b\d+(?:\.\d+)?\b)", body, re.IGNORECASE)
+            desc_clean = desc_m.group(1).strip(" |-:") if desc_m else f"SAC {sac_code}"
+            desc_clean = re.sub(r"\s+", " ", desc_clean).strip()
+
+            if not desc_clean:
+                desc_clean = f"Service ({sac_code})"
+
+            # Ignore regular order settlement charges
+            if any(ig in desc_clean.lower() for ig in IGNORE_KEYWORDS):
                 continue
 
-            base_amt = float(taxable_s.replace(",", ""))
-            gst_amt = float(gst_s.replace(",", ""))
-            rate_val = float(rate_s)
-            if gst_amt == 0 and rate_val > 0:
-                gst_amt = round(base_amt * rate_val / 100.0, 2)
+            # Extract all decimal numbers in this SAC row (e.g. 1549687.60, 18.0, 278943.79, 1828631.39)
+            raw_nums = re.findall(r"(?:Rs\.?\s*)?([\d,]+\.\d{1,2})", body, re.IGNORECASE)
+            nums = [float(n.replace(",", "")) for n in raw_nums]
 
-            found_items.append((desc_clean, base_amt, gst_amt, rate_val))
+            base_amt = 0.0
+            gst_amt = 0.0
+            rate_val = 18.0
 
-        # --- PATTERN B: MYNTRA TABLE FORMAT ---
-        # Format: <6-digit SAC> | <Description> | <Qty> | Rs <UnitPrice> | Rs <BasePrice> | Rs <IGST> | Rs <CGST> | Rs <SGST> | Rs <Total>
-        if not found_items:
-            myntra_pattern = re.finditer(
-                r"\b(99\d{4})\b\s*\|\s*([^|]+?)\s*\|\s*[\d.]+\s*\|\s*Rs\.?\s*[\d,]+\.\d{2}\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})\s*\|\s*Rs\.?\s*([\d,]+\.\d{2})",
-                flat_text,
-                re.IGNORECASE
-            )
-            for m in myntra_pattern:
-                sac, desc, base_s, igst_s, cgst_s, sgst_s, total_s = m.groups()
-                desc_clean = desc.strip()
-                desc_low = desc_clean.lower()
+            if mp_tag == "Myntra" or "Rs" in body:
+                # Myntra order of decimals: [Qty e.g. 1.0, UnitPrice, BasePrice, IGST, CGST, SGST, Total]
+                # Filter out qty (1.0) and tax % (18.00 / 0.00) if present
+                if len(nums) >= 6:
+                    # nums[0]=Qty(1.0), nums[1]=UnitPrice, nums[2]=BasePrice, nums[3]=IGST, nums[4]=CGST, nums[5]=SGST
+                    base_amt = nums[2]
+                    gst_amt = round(nums[3] + nums[4] + nums[5], 2)
+                elif len(nums) >= 3:
+                    # Fallback: find largest as total, second largest as base
+                    non_pct = [x for x in nums if x not in (1.0, 18.0, 9.0, 5.0, 12.0, 28.0, 0.0)]
+                    if len(non_pct) >= 2:
+                        base_amt = non_pct[0]
+                        gst_amt = round(non_pct[-1] - base_amt, 2) if non_pct[-1] > base_amt else round(base_amt * 0.18, 2)
+            else:
+                # Flipkart order of decimals: [TaxableValue, IGSTRate(18.0), IGSTAmount, Total]
+                if len(nums) >= 4:
+                    base_amt = nums[0]
+                    rate_val = nums[1] if nums[1] in (5.0, 12.0, 18.0, 28.0) else 18.0
+                    gst_amt = nums[2]
+                elif len(nums) >= 2:
+                    base_amt = nums[0]
+                    gst_amt = round(base_amt * 0.18, 2)
 
-                if any(ig in desc_low for ig in IGNORE_KEYWORDS):
-                    continue
-
-                base_amt = float(base_s.replace(",", ""))
-                gst_amt = round(
-                    float(igst_s.replace(",", "")) +
-                    float(cgst_s.replace(",", "")) +
-                    float(sgst_s.replace(",", "")),
-                    2
-                )
-                rate_val = round((gst_amt / base_amt) * 100, 1) if base_amt > 0 else 18.0
+            if base_amt > 0:
+                if gst_amt <= 0:
+                    gst_amt = round(base_amt * (rate_val / 100.0), 2)
+                rate_val = round((gst_amt / base_amt) * 100, 1)
                 found_items.append((desc_clean, base_amt, gst_amt, rate_val))
 
-        # --- PATTERN C: FALLBACK FOR ANY OTHER PDF LAYOUT ---
-        if not found_items:
-            sac_m = re.search(r"\b(99\d{4})\b\s*\|?\s*([A-Za-z0-9 \-\/()]+)", flat_text)
-            if sac_m:
-                desc_clean = sac_m.group(2).split("|")[0].strip()
-                if not any(ig in desc_clean.lower() for ig in IGNORE_KEYWORDS):
-                    tot_m = re.search(
-                        r"\bTotal\b[^0-9]{0,20}(?:Rs\.?\s*)?([\d,]+\.\d{2})\s*\|\s*(?:Rs\.?\s*)?([\d,]+\.\d{2})",
-                        flat_text,
-                        re.IGNORECASE
-                    )
-                    if tot_m:
-                        base_amt = float(tot_m.group(1).replace(",", ""))
-                        gst_amt = float(tot_m.group(2).replace(",", ""))
-                        rate_val = round((gst_amt / base_amt) * 100, 1) if base_amt > 0 else 18.0
-                        found_items.append((desc_clean, base_amt, gst_amt, rate_val))
-
-        # Save extracted items with exact GST rate label
         for desc_clean, base_amt, gst_amt, rate_val in found_items:
-            if base_amt > 0 or gst_amt > 0:
-                rate_str = f"{int(rate_val)}%" if rate_val == int(rate_val) else f"{rate_val}%"
-                extracted_entries.append({
-                    "Marketplace": mp_tag,
-                    "Doc_Type": doc_type,
-                    "Label": f"{desc_clean} ({doc_no})",
-                    "Base_Amount": round(base_amt, 2),
-                    "GST_Amount": round(gst_amt, 2),
-                    "GST_Rate": rate_str,
-                    "Source_File": pdf_name
-                })
+            rate_str = f"{int(round(rate_val))}%"
+            extracted_entries.append({
+                "Marketplace": mp_tag,
+                "Doc_Type": doc_type,
+                "Label": f"{desc_clean} ({doc_no})",
+                "Base_Amount": round(base_amt, 2),
+                "GST_Amount": round(gst_amt, 2),
+                "GST_Rate": rate_str,
+                "Source_File": pdf_name
+            })
 
     return extracted_entries
 
@@ -675,12 +667,13 @@ def build_master_workbook(df, month_tag, invoice_entries=None):
         ws["F2"].alignment = Alignment(horizontal="right")
         ws["F2"].border = BORDER_CELL
 
-        # Filter invoice entries relevant to this marketplace
-        mp_base = mp.split("(")[0].strip().lower()
-        mp_inv_entries = [
-            e for e in invoice_entries
-            if e["Marketplace"].lower() in mp_base or mp_base in e["Marketplace"].lower() or e["Marketplace"] == "ALL"
-        ]
+        # Flexible Marketplace Matching (handles "Myntra", "Myntra (JB Fashion)", "Flipkart (Poshax)", etc.)
+        mp_clean = mp.lower()
+        mp_inv_entries = []
+        for e in invoice_entries:
+            e_mp = e["Marketplace"].lower()
+            if e_mp == "all" or e_mp in mp_clean or any(tok in mp_clean for tok in e_mp.split() if len(tok) > 3):
+                mp_inv_entries.append(e)
 
         debit_entries = [e for e in mp_inv_entries if e["Doc_Type"] == "DEBIT_NOTE"]
         credit_entries = [e for e in mp_inv_entries if e["Doc_Type"] == "CREDIT_NOTE"]
@@ -1317,8 +1310,10 @@ if uploaded_files:
 
     if invoice_entries:
         st.success(f"📄 {len(invoice_entries)} Extra Invoice / Credit Note entry(s) extracted (Regular Commission/Shipping ignored) & added to E/F and H/I columns!")
-        with st.expander("Preview Extracted Invoice Charges & Credit Notes"):
+        with st.expander("Preview Extracted Invoice Charges & Credit Notes", expanded=True):
             st.dataframe(pd.DataFrame(invoice_entries), use_container_width=True)
+    elif invoice_files:
+        st.warning("⚠️ PDF upload hui hain lekin unme koi extra non-commission/non-shipping entry nahi mili. Niche check karein ki PDF me selectable text hai ya scanned image.")
 
     month_tag = detect_month_tag(df)
     excel_bytes, ordered_mps = build_master_workbook(df, month_tag, invoice_entries=invoice_entries)
