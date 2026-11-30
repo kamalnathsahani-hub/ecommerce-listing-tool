@@ -40,7 +40,7 @@ def _load_api_keys_module():
 
 _API_KEYS_MOD = _load_api_keys_module()
 
-# Multi-key pool for ImgBB loaded dynamically from pages/api_keys.py
+# Multi-key pool for ImgBB loaded dynamically from pages/api_keys.py and st.secrets
 _DEFAULT_IMGBB_KEYS = [
     str(k).strip()
     for k in (getattr(_API_KEYS_MOD, "IMGBB_KEYS_LIST", []) if _API_KEYS_MOD else [])
@@ -50,26 +50,54 @@ _EXHAUSTED_IMGBB_KEYS = set()
 _KEY_EXHAUSTION_DATA = {}
 _GLOBAL_IMG_CACHE = {}
 _IMG_UPLOAD_LOCK = threading.Lock()
+_THREAD_SAFE_ERRORS = []
 
-def get_imgbb_quota_status():
-    candidate_sources = []
+def _get_all_imgbb_keys():
+    keys = []
+    # 1. UI Overrides (Sidebar / Quick Setup)
     try:
         if "st" in globals() and hasattr(st, "session_state"):
-            if st.session_state.get("ui_set_imgbb"): candidate_sources.append(st.session_state["ui_set_imgbb"])
-            if st.session_state.get("ui_set_imgbb_sidebar"): candidate_sources.append(st.session_state["ui_set_imgbb_sidebar"])
+            for k_ui in ("ui_set_imgbb", "ui_set_imgbb_sidebar"):
+                val = st.session_state.get(k_ui)
+                if val and str(val).strip() not in keys:
+                    keys.append(str(val).strip())
+            overrides = st.session_state.get("api_keys_override", {})
+            if overrides.get("IMGBB_API_KEY") and str(overrides["IMGBB_API_KEY"]).strip() not in keys:
+                keys.append(str(overrides["IMGBB_API_KEY"]).strip())
     except Exception:
         pass
-    candidate_sources += [
-        globals().get("IMGBB_API_KEY"),
-        globals().get("IMGBB_PERMANENT_KEY"),
-    ] + _DEFAULT_IMGBB_KEYS
 
-    all_keys = []
-    for k in candidate_sources:
+    # 2. st.secrets se IMGBB_KEYS, IMGBB_KEYS_LIST ya IMGBB_API_KEY_1..15 check karein
+    try:
+        for list_key in ("IMGBB_KEYS", "IMGBB_KEYS_LIST"):
+            if list_key in st.secrets:
+                raw_list = st.secrets[list_key]
+                if isinstance(raw_list, str):
+                    raw_list = [x.strip() for x in raw_list.replace("\n", ",").split(",") if x.strip()]
+                for k in raw_list:
+                    k_clean = str(k).strip()
+                    if k_clean and k_clean not in keys:
+                        keys.append(k_clean)
+        for i in range(1, 15):
+            for prefix in ("IMGBB_API_KEY_", "IMGBB_KEY_"):
+                k_name = f"{prefix}{i}"
+                if k_name in st.secrets:
+                    k_clean = str(st.secrets[k_name]).strip()
+                    if k_clean and k_clean not in keys:
+                        keys.append(k_clean)
+    except Exception:
+        pass
+
+    # 3. Single global keys aur pages/api_keys.py ki list
+    for k in [globals().get("IMGBB_API_KEY"), globals().get("IMGBB_PERMANENT_KEY")] + _DEFAULT_IMGBB_KEYS:
         k_clean = str(k or "").strip()
-        if k_clean and k_clean not in all_keys:
-            all_keys.append(k_clean)
+        if k_clean and k_clean not in keys:
+            keys.append(k_clean)
 
+    return keys
+
+def get_imgbb_quota_status():
+    all_keys = _get_all_imgbb_keys()
     now = datetime.now()
     # Auto-release keys whose 60-minute window has passed
     for k in list(_EXHAUSTED_IMGBB_KEYS):
@@ -109,8 +137,6 @@ st.title("📦 Multi-Marketplace Auto Listing Generator")
 st.caption("Ajio | Amazon VC | VC➜SC | Amazon SC | Flipkart | Meesho | Myntra + 🤖 AI Vision, Smart Size Chart & HSN Auto-Highlight")
 
 def _load_local_secrets_fallback():
-    # Streamlit secrets.toml direct file loader fallback
-    # Thorough search across current dir, parent dirs, pages/, and user home
     sec_map = {}
     candidate_paths = [
         os.path.join(os.getcwd(), ".streamlit", "secrets.toml"),
@@ -146,7 +172,6 @@ def _load_local_secrets_fallback():
     return sec_map
 
 def _get_secret(name, default=""):
-    # 0. Check session_state UI overrides (allows user to paste keys right in the web app)
     overrides = st.session_state.get("api_keys_override", {})
     if name in overrides and overrides[name]:
         return str(overrides[name]).strip()
@@ -154,7 +179,6 @@ def _get_secret(name, default=""):
         if str(k).strip().upper() == name.strip().upper() and v:
             return str(v).strip()
 
-    # 1. Check st.secrets (Streamlit Cloud Dashboard / standard .streamlit/secrets.toml)
     try:
         if name in st.secrets:
             val = st.secrets[name]
@@ -168,13 +192,11 @@ def _get_secret(name, default=""):
     except Exception:
         pass
 
-    # 2. Check environment variables
     for env_k in [name, name.upper(), name.lower()]:
         env_val = os.environ.get(env_k)
         if env_val not in (None, ""):
             return str(env_val).strip()
 
-    # 3. Direct disk fallback for .streamlit/secrets.toml
     try:
         fallback_map = _load_local_secrets_fallback()
         if name in fallback_map and fallback_map[name]:
@@ -187,9 +209,10 @@ def _get_secret(name, default=""):
 
     return str(default or "").strip()
 
-# Initialize API keys: Checks UI overrides / secrets.toml / env vars first, then pages/api_keys.py
-IMGBB_API_KEY = _get_secret("IMGBB_API_KEY", _DEFAULT_IMGBB_KEYS[0] if _DEFAULT_IMGBB_KEYS else "")
-IMGBB_PERMANENT_KEY = IMGBB_API_KEY  # Backward-compatible alias so NameError is impossible
+# Initialize API keys
+_ALL_INIT_IMGBB = _get_all_imgbb_keys()
+IMGBB_API_KEY = _get_secret("IMGBB_API_KEY", _ALL_INIT_IMGBB[0] if _ALL_INIT_IMGBB else "")
+IMGBB_PERMANENT_KEY = IMGBB_API_KEY
 GEMINI_API_KEY = _get_secret("GEMINI_API_KEY", getattr(_API_KEYS_MOD, "GEMINI_API_KEY", "") if _API_KEYS_MOD else "")
 GEMINI_VISION_MODEL = _get_secret("GEMINI_VISION_MODEL", getattr(_API_KEYS_MOD, "GEMINI_VISION_MODEL", "gemini-2.0-flash") if _API_KEYS_MOD else "gemini-2.0-flash")
 NVIDIA_API_KEY = _get_secret("NVIDIA_API_KEY", getattr(_API_KEYS_MOD, "NVIDIA_API_KEY", "") if _API_KEYS_MOD else "")
@@ -213,10 +236,12 @@ CONVERT_MODE = marketplace.startswith("Convert:")
 with st.sidebar:
     st.write("### ⚙️ ImgBB CDN & Quota Monitor")
     q_status = get_imgbb_quota_status()
-    if q_status["all_exhausted"]:
+    if q_status["total_keys"] == 0:
+        st.error("🚨 **Koi ImgBB Key Nahi Mili!** `secrets.toml` me `IMGBB_KEYS` dalein ya niche paste karein.")
+    elif q_status["all_exhausted"]:
         st.error(f"🚨 **ImgBB Upload Limit Reached!**\n* **Agla Upload Time:** Lagbhag **{q_status['reset_time_str']}** ({q_status['remaining_min']} min baad)\n* **Solution:** Niche nayi free ImgBB key dalein.")
     elif q_status["exhausted_keys_count"] > 0:
-        st.warning(f"ℹ️ {q_status['exhausted_keys_count']} key rate-limited hai, lekin **{q_status['active_keys_count']} backup key(s)** active hain.")
+        st.warning(f"ℹ️ {q_status['exhausted_keys_count']} key rate-limited hai, lekin **{q_status['active_keys_count']}/{q_status['total_keys']} backup key(s)** active hain.")
     else:
         st.success(f"🟢 **ImgBB Active:** Sabhi {q_status['total_keys']} keys available hain.")
 
@@ -229,19 +254,23 @@ with st.sidebar:
     if st.button("🔄 Check & Reset Quota Now"):
         _EXHAUSTED_IMGBB_KEYS.clear()
         _KEY_EXHAUSTION_DATA.clear()
+        _THREAD_SAFE_ERRORS.clear()
         st.rerun()
 
 _api_errors = st.session_state.setdefault("api_errors", {})
+if _THREAD_SAFE_ERRORS:
+    _api_errors["ImgBB_Last"] = " | ".join(_THREAD_SAFE_ERRORS[-3:])
+
+_has_any_imgbb = len(_get_all_imgbb_keys()) > 0
 _missing_keys = [
     n for n, v in [
-        ("IMGBB_API_KEY", globals().get("IMGBB_API_KEY") or globals().get("IMGBB_PERMANENT_KEY")),
+        ("IMGBB_KEYS / IMGBB_API_KEY", _has_any_imgbb),
         ("GEMINI_API_KEY", globals().get("GEMINI_API_KEY")),
         ("NVIDIA_API_KEY", globals().get("NVIDIA_API_KEY")),
         ("GROQ_API_KEY", globals().get("GROQ_API_KEY")),
     ] if not v
 ]
 
-# Only show missing API keys warning if NOT in Convert mode (Convert mode doesn't need AI/ImgBB!)
 if _missing_keys and not CONVERT_MODE:
     st.warning("⚠️ Ye keys `secrets.toml` / environment me nahi mili: **" + ", ".join(_missing_keys) + "**. Missing provider skip hogi.")
     with st.expander("🔑 Quick API Keys Setup (Yahan direct paste karein ya Streamlit Cloud Secrets me dalein)", expanded=False):
@@ -710,140 +739,121 @@ def _is_synthetic_hash_url(url, md5_hex=""):
     return False
 
 
-def upload_to_imgbb(image_bytes, api_key=None):
+def upload_to_imgbb(image_bytes, api_key=None, return_err=False):
     if not image_bytes:
-        return None
+        return (None, "Empty image bytes") if return_err else None
     h = hashlib.md5(image_bytes).hexdigest()
     with _IMG_UPLOAD_LOCK:
         if h in _GLOBAL_IMG_CACHE and _GLOBAL_IMG_CACHE[h] and not _is_synthetic_hash_url(_GLOBAL_IMG_CACHE[h], h):
-            return _GLOBAL_IMG_CACHE[h]
+            return (_GLOBAL_IMG_CACHE[h], None) if return_err else _GLOBAL_IMG_CACHE[h]
 
-    ui_key1, ui_key2 = None, None
-    try:
-        if "st" in globals() and hasattr(st, "session_state"):
-            ui_key1 = st.session_state.get("ui_set_imgbb")
-            ui_key2 = st.session_state.get("ui_set_imgbb_sidebar")
-    except Exception:
-        pass
-
-    candidate_sources = [
-        api_key,
-        ui_key1,
-        ui_key2,
-        globals().get("IMGBB_API_KEY"),
-        globals().get("IMGBB_PERMANENT_KEY"),
-    ] + _DEFAULT_IMGBB_KEYS
+    all_candidate_keys = _get_all_imgbb_keys()
+    if api_key and str(api_key).strip() and str(api_key).strip() not in all_candidate_keys:
+        all_candidate_keys.insert(0, str(api_key).strip())
 
     now = datetime.now()
     with _IMG_UPLOAD_LOCK:
-        # Auto-release only keys whose 60-minute cooldown window has expired
         for ek in list(_EXHAUSTED_IMGBB_KEYS):
             info = _KEY_EXHAUSTION_DATA.get(ek)
             if info and now >= info.get("reset_at", now):
                 _EXHAUSTED_IMGBB_KEYS.discard(ek)
-        keys_to_try = []
-        for k in candidate_sources:
-            k_clean = str(k or "").strip()
-            if k_clean and k_clean not in keys_to_try and k_clean not in _EXHAUSTED_IMGBB_KEYS:
-                keys_to_try.append(k_clean)
+        keys_to_try = [k for k in all_candidate_keys if k not in _EXHAUSTED_IMGBB_KEYS]
 
     if not keys_to_try:
-        return None
+        err_msg = f"Sabhi {len(all_candidate_keys)} ImgBB API keys ki hourly limit khatam ho chuki hai (ya 0 keys configured hain)."
+        return (None, err_msg) if return_err else None
 
     jpeg_bytes = _prepare_jpeg_for_imgbb(image_bytes)
     b64_str = base64.b64encode(jpeg_bytes).decode('utf-8')
+    attempt_logs = []
 
-    for key_use in keys_to_try:
+    for idx, key_use in enumerate(keys_to_try, 1):
         with _IMG_UPLOAD_LOCK:
             if key_use in _EXHAUSTED_IMGBB_KEYS:
                 continue
-        for attempt in range(2):
-            try:
-                res = requests.post(
-                    "https://api.imgbb.com/1/upload",
-                    data={"key": key_use, "image": b64_str},
-                    timeout=(5, 15),
-                )
-                if res.status_code == 200:
-                    body = res.json()
-                    data = body.get('data') or {}
-                    img_obj = data.get('image') if isinstance(data.get('image'), dict) else {}
-                    real_url = img_obj.get('url') or data.get('url') or data.get('display_url')
-                    if real_url:
-                        clean_url = str(real_url).strip()
-                        with _IMG_UPLOAD_LOCK:
-                            _GLOBAL_IMG_CACHE[h] = clean_url
-                        return clean_url
-                    err_msg = str(body.get('error', '') or body)[:200]
+        try:
+            res = requests.post(
+                "https://api.imgbb.com/1/upload",
+                data={"key": key_use, "image": b64_str},
+                timeout=(8, 25),
+            )
+            if res.status_code == 200:
+                body = res.json()
+                data = body.get('data') or {}
+                img_obj = data.get('image') if isinstance(data.get('image'), dict) else {}
+                real_url = img_obj.get('url') or data.get('url') or data.get('display_url')
+                if real_url:
+                    clean_url = str(real_url).strip()
                     with _IMG_UPLOAD_LOCK:
-                        _EXHAUSTED_IMGBB_KEYS.add(key_use)
-                        _KEY_EXHAUSTION_DATA[key_use] = {
-                            "exhausted_at": datetime.now(),
-                            "reset_at": datetime.now() + timedelta(minutes=60),
-                            "error": err_msg
-                        }
-                    _record_api_error("ImgBB", f"Key ...{key_use[-4:]} switched to next key ({err_msg[:120]})")
-                    break
-                elif res.status_code in (400, 429, 403):
-                    with _IMG_UPLOAD_LOCK:
-                        _EXHAUSTED_IMGBB_KEYS.add(key_use)
-                        _KEY_EXHAUSTION_DATA[key_use] = {
-                            "exhausted_at": datetime.now(),
-                            "reset_at": datetime.now() + timedelta(minutes=60),
-                            "error": res.text[:200]
-                        }
-                    _record_api_error("ImgBB", f"Key ...{key_use[-4:]} limit hit, switching to next key: {res.text[:120]}")
-                    break
-                else:
-                    _record_api_error("ImgBB", f"HTTP {res.status_code}: {res.text[:150]}")
-            except Exception as e:
-                _record_api_error("ImgBB", f"Upload exception: {e}")
-                time.sleep(0.3)
-    return None
+                        _GLOBAL_IMG_CACHE[h] = clean_url
+                    return (clean_url, None) if return_err else clean_url
+                err_msg = str((body.get('error') or {}).get('message') if isinstance(body.get('error'), dict) else body.get('error') or body)[:150]
+            else:
+                try:
+                    err_body = res.json()
+                    err_msg = (err_body.get('error') or {}).get('message') if isinstance(err_body.get('error'), dict) else str(err_body.get('error') or res.text[:150])
+                except Exception:
+                    err_msg = f"HTTP {res.status_code}: {res.text[:120]}"
 
-def upload_to_imgbb_cached(image_bytes, api_key=None, cache=None, sku_hint="", img_idx=1):
+            # Key par limit ya error aate hi use 60 min ke liye block karke agli key try karein
+            with _IMG_UPLOAD_LOCK:
+                _EXHAUSTED_IMGBB_KEYS.add(key_use)
+                _KEY_EXHAUSTION_DATA[key_use] = {
+                    "exhausted_at": datetime.now(),
+                    "reset_at": datetime.now() + timedelta(minutes=60),
+                    "error": err_msg
+                }
+            attempt_logs.append(f"Key #{idx} (...{key_use[-4:]}): {err_msg}")
+        except Exception as e:
+            attempt_logs.append(f"Key #{idx} (...{key_use[-4:]}): Network/Timeout ({str(e)[:80]})")
+            time.sleep(0.3)
+
+    final_err = " | ".join(attempt_logs[-3:]) if attempt_logs else "Unknown ImgBB error"
+    with _IMG_UPLOAD_LOCK:
+        _THREAD_SAFE_ERRORS.append(final_err)
+    return (None, final_err) if return_err else None
+
+def upload_to_imgbb_cached(image_bytes, api_key=None, cache=None, sku_hint="", img_idx=1, return_err=False):
     if not image_bytes:
-        return None
-    api_key = api_key or globals().get("IMGBB_API_KEY") or globals().get("IMGBB_PERMANENT_KEY") or (_DEFAULT_IMGBB_KEYS[0] if _DEFAULT_IMGBB_KEYS else "")
+        return (None, "Empty image") if return_err else None
     h = hashlib.md5(image_bytes).hexdigest()
     cache_key = f"real_imgbb_{h}"
     if cache is not None:
         if cache_key in cache and cache[cache_key] and not _is_synthetic_hash_url(cache[cache_key], h):
-            return cache[cache_key]
+            return (cache[cache_key], None) if return_err else cache[cache_key]
         if h in cache and cache[h] and not _is_synthetic_hash_url(cache[h], h):
             cache[cache_key] = cache[h]
-            return cache[h]
+            return (cache[h], None) if return_err else cache[h]
     with _IMG_UPLOAD_LOCK:
         if h in _GLOBAL_IMG_CACHE and _GLOBAL_IMG_CACHE[h] and not _is_synthetic_hash_url(_GLOBAL_IMG_CACHE[h], h):
             val = _GLOBAL_IMG_CACHE[h]
             if cache is not None:
                 cache[cache_key] = val
                 cache[h] = val
-            return val
-    url = upload_to_imgbb(image_bytes, api_key)
+            return (val, None) if return_err else val
+    url, err = upload_to_imgbb(image_bytes, api_key, return_err=True)
     if url:
         with _IMG_UPLOAD_LOCK:
             _GLOBAL_IMG_CACHE[h] = url
         if cache is not None:
             cache[cache_key] = url
             cache[h] = url
-        return url
-    return None
+        return (url, None) if return_err else url
+    return (None, err) if return_err else None
 
 def batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache, pbar=None, status_box=None):
     """
-    High-speed parallel upload of all ZIP images & size charts.
-    Uses ThreadPoolExecutor(max_workers=5) for 5-10x faster listing creation.
-    Populates ctx['live_links_cache'] and ctx['size_chart_urls'] under all SKU variations.
+    High-speed parallel upload of all ZIP images & size charts across all backup ImgBB keys.
+    Records exact failure reasons in ctx['upload_failures'] if any image fails after checking all keys.
     """
     tasks = []
     for fld, sc_info in (pl_size_charts or {}).items():
         if isinstance(sc_info, dict) and sc_info.get('bytes'):
-            tasks.append(('sc', fld, 0, sc_info['bytes']))
+            tasks.append(('sc', fld, 0, sc_info.get('filename', 'size_chart.jpg'), sc_info['bytes']))
 
     for fld, img_tuples in (pl_zip_images or {}).items():
         for idx_im, (iname, ibytes) in enumerate(img_tuples, start=1):
-            tasks.append(('img', fld, idx_im, ibytes))
+            tasks.append(('img', fld, idx_im, iname, ibytes))
 
     total_tasks = len(tasks)
     if total_tasks == 0:
@@ -851,18 +861,18 @@ def batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache, p
 
     ctx.setdefault('live_links_cache', {})
     ctx.setdefault('size_chart_urls', {})
+    ctx.setdefault('upload_failures', [])
 
     def _do_upload(item):
-        t_type, fld, idx, ibytes = item
-        url = upload_to_imgbb_cached(ibytes, globals().get("IMGBB_API_KEY"), img_cache, sku_hint=fld, img_idx=idx)
-        return (t_type, fld, idx, url)
+        t_type, fld, idx, iname, ibytes = item
+        url, err = upload_to_imgbb_cached(ibytes, None, img_cache, sku_hint=fld, img_idx=idx, return_err=True)
+        return (t_type, fld, idx, iname, url, err)
 
     completed = 0
     folder_results = {}
     for fld in (pl_zip_images or {}):
         folder_results[fld] = []
 
-    failed_uploads = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
         futures = {executor.submit(_do_upload, item): item for item in tasks}
         for fut in concurrent.futures.as_completed(futures):
@@ -874,30 +884,48 @@ def batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache, p
                 try: status_box.text(f"⚡ Live uploading images to ImgBB CDN: {completed}/{total_tasks} completed...")
                 except Exception: pass
             try:
-                t_type, fld, idx, url = fut.result()
+                t_type, fld, idx, iname, url, err = fut.result()
                 if not url:
-                    failed_uploads += 1
-                if t_type == 'sc' and url:
+                    ctx['upload_failures'].append({
+                        "Folder / SKU": str(fld),
+                        "Image File": f"{iname} ({'Size Chart' if t_type == 'sc' else f'Image {idx}'})",
+                        "Issue / Reason": str(err or "All ImgBB keys failed")
+                    })
+                elif t_type == 'sc':
                     for k in [fld, clean_sku_name(fld), str(fld).strip(), str(fld).lower(), clean_sku_name(fld).lower()]:
                         ctx['size_chart_urls'][k] = url
                     if not ctx.get('size_chart_cdn_url'):
                         ctx['size_chart_cdn_url'] = url
-                elif t_type == 'img' and url:
+                elif t_type == 'img':
                     folder_results.setdefault(fld, []).append((idx, url))
             except Exception as e:
-                failed_uploads += 1
-                _record_api_error("ImgBB_Batch", f"Error uploading image: {e}")
+                ctx['upload_failures'].append({
+                    "Folder / SKU": "Batch Worker",
+                    "Image File": "-",
+                    "Issue / Reason": str(e)
+                })
 
     for fld, items in folder_results.items():
         sorted_urls = [u for idx, u in sorted(items, key=lambda x: x[0]) if u]
-        for k in [fld, str(fld).strip(), clean_sku_name(fld), pl_clean_sku_name(fld), pl_extract_style_code(fld), str(fld).lower(), clean_sku_name(fld).lower(), pl_clean_sku_name(fld).lower(), pl_extract_style_code(fld).lower()]:
-            ctx['live_links_cache'][k] = sorted_urls
+        if sorted_urls:
+            for k in [fld, str(fld).strip(), clean_sku_name(fld), pl_clean_sku_name(fld), pl_extract_style_code(fld), str(fld).lower(), clean_sku_name(fld).lower(), pl_clean_sku_name(fld).lower(), pl_extract_style_code(fld).lower()]:
+                ctx['live_links_cache'][k] = sorted_urls
 
-    if failed_uploads > 0 and len(_EXHAUSTED_IMGBB_KEYS) >= len(_DEFAULT_IMGBB_KEYS):
-        try:
-            st.warning(f"⚠️ {failed_uploads} images upload nahi ho saki kyunki ImgBB ki API quota limit reach ho gayi hai. Sidebar me nayi ImgBB API Key paste karke dubara try karein.")
-        except Exception:
-            pass
+@st.dialog("⚠️ Kuch Images Upload Nahi Ho Saki (ImgBB Issue)", width="large")
+def show_upload_issue_popup(failures, file_bytes, file_name):
+    total_k = len(_get_all_imgbb_keys())
+    st.error(f"Sabhi **{total_k}** ImgBB API keys check karne ke baad bhi **{len(failures)}** image(s) ka link nahi ban paya. Isliye un cells ko blank chhoda gaya hai.")
+    st.write("**Kya problem aayi (Exact Error Details):**")
+    st.dataframe(failures, use_container_width=True)
+    st.info("💡 **Aapke paas 2 options hain:**\n1. Niche button se ye file **abhi download** kar lein (baki saara data 100% bhara hua hai).\n2. Ya fir Sidebar me nayi ImgBB API key paste karke dubara Generate karein.")
+    st.download_button(
+        label=f"📥 Fir Bhi File Download Karein ({file_name})",
+        data=file_bytes,
+        file_name=file_name,
+        mime=_mime_for(file_name),
+        type="primary",
+        key=f"popup_force_dl_{hashlib.md5(file_bytes[:512]).hexdigest()}"
+    )
 
 def _resolve_validation_formula(ws, f1):
     f1 = str(f1 or '').strip()
@@ -1012,7 +1040,6 @@ def build_sheet_dropdown_map(ws):
         ws_dd = wb['Dropdown Lists']
         for c in range(1, ws.max_column + 1):
             attr = str(ws.cell(5, c).value or '').strip()
-            lbl = str(ws.cell(4, c).value or '').strip().lower()
             k_norm = _norm_amazon_key(attr)
             collected = []
             for dd_c in range(1, ws_dd.max_column + 1):
@@ -1049,7 +1076,6 @@ def smart_pick_dropdown_value(options, desired=None, header_name="", cat="appare
     lower_opts = {o.lower(): o for o in str_opts}
     if d_low and d_low in lower_opts: return lower_opts[d_low]
 
-    # Special handling for Size: match alpha prefix before parenthesis, e.g. 'L' -> 'L (l)', 'M' -> 'M (m)'
     if d_low:
         norm_size = {'xxl': '2xl', 'xxxl': '3xl', 'xxxxl': '4xl', 'xxxxxl': '5xl'}.get(d_low, d_low)
         if d_low in ('xxl', '2xl'):
@@ -1608,7 +1634,6 @@ def load_workbook_clean(uploaded_file_or_bytes, name=""):
 
     errors = []
 
-    # 1. Modern .xlsx / .xlsm (ZIP archive)
     if len(raw_bytes) > 4 and raw_bytes[:4] == b"PK\x03\x04" and zipfile.is_zipfile(io.BytesIO(raw_bytes)):
         try:
             wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), keep_vba=fname.lower().endswith('.xlsm'))
@@ -1620,7 +1645,6 @@ def load_workbook_clean(uploaded_file_or_bytes, name=""):
         except Exception as e:
             errors.append(f"openpyxl: {e}")
 
-    # 2. Excel 2003 XML (SpreadsheetML) saved as .xls (common on Flipkart / portals)
     wb_xml = _parse_spreadsheetml_to_wb(raw_bytes)
     if wb_xml is not None:
         return wb_xml
@@ -1632,7 +1656,6 @@ def load_workbook_clean(uploaded_file_or_bytes, name=""):
             return int(v)
         return v
 
-    # 3. Legacy Binary BIFF8 .xls via xlrd (preserving hidden sheets, frozen panes, merges, col widths)
     xlrd_attempts = [
         {"formatting_info": True},
         {"formatting_info": False},
@@ -1683,7 +1706,6 @@ def load_workbook_clean(uploaded_file_or_bytes, name=""):
         except Exception as e:
             errors.append(f"xlrd({kwargs}): {e}")
 
-    # 4. HTML table saved with .xls extension (pandas first, then stdlib zero-dependency fallback)
     try:
         dfs = pd.read_html(io.BytesIO(raw_bytes))
         if dfs:
@@ -1705,7 +1727,6 @@ def load_workbook_clean(uploaded_file_or_bytes, name=""):
     if wb_html is not None:
         return wb_html
 
-    # 5. Plain CSV / TSV saved with .xls extension
     if b"\x00" not in raw_bytes[:1024]:
         try:
             df_csv = pd.read_csv(io.BytesIO(raw_bytes), sep=None, engine="python")
@@ -1723,7 +1744,6 @@ def load_workbook_clean(uploaded_file_or_bytes, name=""):
         except Exception as e:
             errors.append(f"csv: {e}")
 
-    # 6. Last resort for PK zip files
     if raw_bytes[:2] == b"PK":
         wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
         for s in wb.sheetnames:
@@ -1749,7 +1769,6 @@ def pick_template_sheet(wb):
     return wb.worksheets[0]
 
 def get_sku_img_urls(raw_fld, ctx, clean_style):
-    # Strictly real uploaded ImgBB URLs from ZIP images
     cand_keys = [raw_fld, clean_style, clean_sku_name(raw_fld), str(raw_fld).strip(), str(clean_style).strip()]
     cand_keys += [k.lower() for k in list(cand_keys)]
 
@@ -1776,9 +1795,15 @@ def get_sku_img_urls(raw_fld, ctx, clean_style):
                     break
         if matched_tuples:
             for idx_im, (iname, ibytes) in enumerate(matched_tuples, start=1):
-                u = upload_to_imgbb_cached(ibytes, globals().get("IMGBB_API_KEY"), img_cache, sku_hint=clean_style, img_idx=idx_im)
+                u, err = upload_to_imgbb_cached(ibytes, None, img_cache, sku_hint=clean_style, img_idx=idx_im, return_err=True)
                 if u:
                     urls.append(u)
+                else:
+                    ctx.setdefault('upload_failures', []).append({
+                        "Folder / SKU": str(raw_fld),
+                        "Image File": str(iname),
+                        "Issue / Reason": str(err or "Upload failed")
+                    })
             if urls:
                 for k in cand_keys:
                     ctx.setdefault('live_links_cache', {})[k] = urls
@@ -2392,8 +2417,7 @@ def run_meesho(uploaded_file, ctx, size_charts_data=None):
     return_price_val = (int(raw_return_price) if raw_return_price.isdigit() else raw_return_price) if raw_return_price else ((meesho_price_val - rec_diff) if (isinstance(meesho_price_val, int) and meesho_price_val > rec_diff) else None)
     gst_val, inv_val = int(ctx.get('meesho_gst', 5)), int(ctx.get('quantity', 0))
 
-    group_options = dropdown_map.get(c_group_id, [f"Group  {i}" for i in range(1, 201)])
-    family_to_group, group_counter, total_added, preview = {}, 0, 0, []
+    total_added, preview = 0, []
     sc_meas_all = ctx.get('size_chart_measurements') or {}
 
     for raw_fld in ctx['folders']:
@@ -2403,12 +2427,6 @@ def run_meesho(uploaded_file, ctx, size_charts_data=None):
         det_gen = tpl_gen if tpl_gen in ('Men', 'Women') else resolve_gender(clean_style, ctx)
         det_col = resolve_color(raw_fld, clean_style, ctx)
         sc_data = sc_meas_all.get(raw_fld) or sc_meas_all.get('default') or {}
-
-        fam_key = _extract_meesho_group_prefix(raw_fld)
-        if fam_key not in family_to_group:
-            group_counter += 1
-            family_to_group[fam_key] = smart_pick_dropdown_value(group_options, desired=f"Group  {group_counter}", fallback=f"Group {group_counter:02d}")
-        group_id_val = family_to_group[fam_key]
 
         attrs = _infer_meesho_garment_attributes(raw_fld, clean_style, cat, det_gen, det_col, ctx)
         if sc_data.get('sleeve_length') and not any(w in raw_fld.lower() for w in ['full', 'half', 'short']):
@@ -2473,7 +2491,6 @@ def run_meesho(uploaded_file, ctx, size_charts_data=None):
                     ws.cell(curr_r, c_im).value = sku_img_urls[img_i]
             mset(curr_r, c_style_id, clean_style); mset(curr_r, c_sku_id, full_sku); mset(curr_r, c_brand_name, ctx.get('brand', ''))
 
-            # Special Meesho requirement: Group ID must be left BLANK, but color highlighted
             if c_group_id:
                 ws.cell(curr_r, c_group_id).value = None
                 ws.cell(curr_r, c_group_id).fill = HIGHLIGHT_FILL
@@ -2601,7 +2618,6 @@ def run_generic_marketplace(uploaded_file, ctx, mp):
         else:
             break
 
-    # Build Index allowed-values map for Flipkart templates (since .xls xlrd doesn't carry openpyxl DataValidation)
     index_allowed = {}
     if mp == 'Flipkart' and 'Index' in wb.sheetnames:
         ws_idx = wb['Index']
@@ -2617,7 +2633,6 @@ def run_generic_marketplace(uploaded_file, ctx, mp):
             if vals_list:
                 index_allowed[ih] = vals_list
 
-    # Track exact cell writes so .xls templates can be updated in-place via xlutils.copy without altering anything else
     xls_writes = []
 
     def W(row, key, value, fill=None, font=None):
@@ -2720,7 +2735,6 @@ def run_generic_marketplace(uploaded_file, ctx, mp):
             W(r, 'price', ctx['selling_price'] or None)
             count += 1
 
-    # If original template is legacy .xls and xlutils.copy is available, update it in-place to preserve 100% of original template
     if raw_bytes and raw_bytes[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
         try:
             import xlutils.copy
@@ -2763,8 +2777,6 @@ def run_myntra(uploaded_file, ctx):
             if nc in norm_to_col: return norm_to_col[nc]
         return None
 
-    # Identity & Grouping
-    c_style_id = find_mcol(['styleId'])
     c_style_group = find_mcol(['styleGroupId', 'stylegroup'])
     c_vendor_sku = find_mcol(['vendorSkuCode', 'vendor_sku', 'sku'])
     c_vendor_art_num = find_mcol(['vendorArticleNumber', 'stylecode', 'vendorarticlenumber'])
@@ -2783,7 +2795,6 @@ def run_myntra(uploaded_file, ctx):
     c_std_size = find_mcol(['Standard Size'])
     c_is_std_label = find_mcol(['is Standard Size present on Label'])
     c_brand_color = find_mcol(['Brand Colour (Remarks)', 'Brand Colour'])
-    c_gtin = find_mcol(['GTIN', 'EAN', 'Barcode'])
     c_hsn = find_mcol(['HSN'])
     c_sku_code = find_mcol(['SKUCode'])
     c_mrp = find_mcol(['MRP'])
@@ -2798,7 +2809,6 @@ def run_myntra(uploaded_file, ctx):
     c_season = find_mcol(['season', 'Season'])
     c_ai_label = find_mcol(['AI Label'])
     c_product_details = find_mcol(['Product Details', 'description'])
-    c_style_note = find_mcol(['styleNote'])
     c_mat_care_desc = find_mcol(['materialCareDescription'])
     c_size_fit_desc = find_mcol(['sizeAndFitDescription'])
     c_disp_name = find_mcol(['productDisplayName', 'title'])
@@ -2814,7 +2824,6 @@ def run_myntra(uploaded_file, ctx):
     c_surface_styling = find_mcol(['Surface Styling'])
     c_length = find_mcol(['Length'])
     c_hemline = find_mcol(['Hemline'])
-    c_placket = find_mcol(['Placket'])
     c_print_type = find_mcol(['Print or Pattern Type'])
     c_wash_care = find_mcol(['Wash Care'])
     c_pocket_type = find_mcol(['Pocket Type'])
@@ -2836,7 +2845,6 @@ def run_myntra(uploaded_file, ctx):
     c_type = find_mcol(['Type'])
     c_fabric_type = find_mcol(['Fabric Type'])
     c_main_trend = find_mcol(['Main Trend'])
-    # Images
     c_img_front = find_mcol(['Front Image', 'Image 1', 'Image1'])
     c_img_side = find_mcol(['Side Image', 'Image 2', 'Image2'])
     c_img_back = find_mcol(['Back Image', 'Image 3', 'Image3'])
@@ -2844,7 +2852,6 @@ def run_myntra(uploaded_file, ctx):
     c_img_look = find_mcol(['Look Shot Image', 'Image 5', 'Image5'])
     c_img_add1 = find_mcol(['Additional Image 1', 'Image 6', 'Image6'])
     c_img_add2 = find_mcol(['Additional Image 2', 'Image 7', 'Image7'])
-    # Measurements
     c_across_shoulder = find_mcol(['Across Shoulder ( Inches )', 'Shoulder ( Inches )'])
     c_bust = find_mcol(['Bust ( Inches )', 'Garment Bust ( Inches )'])
     c_to_fit_bust = find_mcol(['To Fit Bust ( Inches )'])
@@ -2856,9 +2863,7 @@ def run_myntra(uploaded_file, ctx):
     c_to_fit_waist = find_mcol(['To Fit Waist ( Inches )'])
     c_inseam = find_mcol(['Inseam Length ( Inches )'])
     c_hips = find_mcol(['Hips ( Inches )', 'To Fit Hip ( Inches )'])
-    c_rise = find_mcol(['Rise ( Inches )'])
 
-    # Determine next available row to populate (appends cleanly)
     curr_r = 4
     check_col = c_vendor_sku or c_style_group or c_vendor_art_num or c_vendor_art_name or 3
     while curr_r <= ws.max_row and ws.cell(curr_r, check_col).value not in (None, ''):
@@ -2891,7 +2896,6 @@ def run_myntra(uploaded_file, ctx):
         fit_desired = f"{fit_val} Fit" if not fit_val.endswith('Fit') else fit_val
         occ_desired = resolve_occasion(clean_style, cat, ctx)
         season_desired = resolve_season(clean_style, cat, ctx)
-        w_dims = get_smart_weight_and_dims(cat)
         bullets_list, desc_text = build_freehand_bullets_and_desc(cat, ctx.get('brand', ''), det_gen, mat_val)
         product_details_text = "\n".join(bullets_list) if bullets_list else desc_text
         urls = get_sku_img_urls(raw_fld, ctx, clean_style)
@@ -3010,7 +3014,6 @@ def run_myntra(uploaded_file, ctx):
             if c_type: M(c_type, 'Denim Shorts' if cat == 'shorts' else ('Straight' if cat == 'skirt' else 'Regular'))
             if c_main_trend: M(c_main_trend, 'New Basics')
 
-            # Images
             if c_img_front and len(urls) > 0: ws.cell(curr_r, c_img_front).value = urls[0]
             if c_img_side and len(urls) > 1: ws.cell(curr_r, c_img_side).value = urls[1]
             if c_img_back and len(urls) > 2: ws.cell(curr_r, c_img_back).value = urls[2]
@@ -3019,7 +3022,6 @@ def run_myntra(uploaded_file, ctx):
             if c_img_add1 and len(urls) > 5: ws.cell(curr_r, c_img_add1).value = urls[5]
             if c_img_add2 and len(urls) > 6: ws.cell(curr_r, c_img_add2).value = urls[6]
 
-            # Measurements
             if c_waist: M(c_waist, meas['waist'])
             if c_to_fit_waist: M(c_to_fit_waist, meas['to_fit_waist'])
             if c_inseam: M(c_inseam, meas['inseam'])
@@ -3212,13 +3214,6 @@ def convert_vc_to_sc(vc_file, sc_file, ctx):
         if m_str and m_str not in seen_models: seen_models.add(m_str); unique_models_ordered.append(m_str); model_to_sheet[m_str] = sh_title
 
     preview, total_written = [], 0
-    def apply_common_fixed_fields(row_idx):
-        if sc_action_col: ws_sc.cell(row_idx, sc_action_col).value = action_val
-        if sc_var_theme_col: ws_sc.cell(row_idx, sc_var_theme_col).value = var_theme_val
-        if sc_condition_col: ws_sc.cell(row_idx, sc_condition_col).value = cond_new_val
-        if sc_fulfillment_col: ws_sc.cell(row_idx, sc_fulfillment_col).value = fulfillment_default_val
-        if sc_quantity_col: ws_sc.cell(row_idx, sc_quantity_col).value = qty_zero_val
-
     def write_parent_row(model_sku):
         nonlocal curr_r, total_written
         ref_cells = model_first_child_cells.get(model_sku) or (vc_rows_data[0][2] if vc_rows_data else {})
@@ -3259,6 +3254,7 @@ def convert_vc_to_sc(vc_file, sc_file, ctx):
         if sc_shipping_tpl_col: ws_sc.cell(curr_r, sc_shipping_tpl_col).value = shipping_tpl_val
         preview.append({'Row': curr_r, 'Source VC Sheet': src_sheet_name, 'SKU': child_sku, 'Product Type': mapped_cells.get(sc_prod_type_col, '') if sc_prod_type_col else '', 'Listing Action': action_val, 'Parentage Level': child_val, 'Parent SKU': model_str, 'Variation Theme': var_theme_val, 'Product Id Type': asin_type_val, 'Product Id': mapped_cells.get(sc_prod_id_val_col, '') if sc_prod_id_val_col else '', 'Shipping Template': shipping_tpl_val, 'Model Name': model_str, 'Item Name': mapped_cells.get(sc_title_col, '') if sc_title_col else ''})
         curr_r += 1; total_written += 1
+
     if parent_position == 'top':
         for m_sku in unique_models_ordered: write_parent_row(m_sku)
         for c_sku, m_str, m_cells, sh_title in vc_rows_data: write_child_row(c_sku, m_str, m_cells, sh_title)
@@ -3475,14 +3471,6 @@ def pl_run_perfect_ajio_listing(template_file_or_bytes, zip_images_data, detecte
         bottom_val = sc_data.get('bottomwear_type') or ("Capris" if "capri" in fld.lower() else "Pyjamas")
         desc_text, high_text, add_text = pl_build_dynamic_seo_content(cat_detected, gender_detected, ctx.get('brand', ''), mat_val, pattern_val, ctx.get('keywords', ''))
         img_urls = get_sku_img_urls(fld, ctx, base_sku)
-        if not img_urls:
-            cache_dict = ctx.get('live_links_cache') or {}
-            for k in [fld, base_sku, pl_clean_sku_name(fld), str(fld).strip(), str(base_sku).strip(), fld.lower(), base_sku.lower()]:
-                if k in cache_dict and cache_dict[k]:
-                    img_urls = list(cache_dict[k])
-                    break
-        sc_url = (ctx.get('size_chart_urls') or {}).get(fld) or (ctx.get('size_chart_urls') or {}).get(base_sku) or ctx.get('size_chart_cdn_url')
-        if sc_url and sc_url not in img_urls: img_urls.append(sc_url)
         hsn_val, hsn_is_auto = pl_resolve_hsn_code(ctx.get('hsn'), sku_cat, fld)
 
         preview.append({'Style Code': style_code, 'Base SKU': base_sku, 'Category': cat_detected, 'Color': det_col, 'HSN': f"{hsn_val} (Auto-Highlighted)" if hsn_is_auto else hsn_val, 'Season': f"{ai_season_cd} ({season_year})", 'Product Group': ai_prod_grp, 'Weight (g)': f"{dims_data['art_wt']}/{dims_data['pkg_wt']}"})
@@ -3597,12 +3585,14 @@ def render_listing_ui():
         st.write("##### 🌐 Live CDN & Cloud Hosting")
         auto_cdn = st.checkbox("Images ko auto CDN links (ImgBB) me convert karein", value=True, key="pl_auto_cdn")
         q_stat = get_imgbb_quota_status()
-        if q_stat["all_exhausted"]:
+        if q_stat["total_keys"] == 0:
+            st.error("⚠️ **0 ImgBB Keys Detected:** `st.secrets['IMGBB_KEYS']` me keys dalein.")
+        elif q_stat["all_exhausted"]:
             st.error(f"⏰ **ImgBB Upload Limit Reached:** Agla upload lagbhag **{q_stat['reset_time_str']}** ({q_stat['remaining_min']} min baad) start ho payega. Ya sidebar me nayi key dalein.")
         elif q_stat["exhausted_keys_count"] > 0:
-            st.info(f"⚡ Multi-Key Active: {q_stat['active_keys_count']} backup keys running.")
+            st.info(f"⚡ Multi-Key Active: {q_stat['active_keys_count']}/{q_stat['total_keys']} backup keys running.")
         else:
-            st.caption("⚡ Direct CDN Link Active: ImgBB se direct public URLs auto-generate honge.")
+            st.caption(f"⚡ Direct CDN Link Active: Sabhi {q_stat['total_keys']} ImgBB API keys auto-rotation ke liye ready hain.")
 
     dropbox_url, manual_skus = "", ""
     if not is_ajio:
@@ -3697,15 +3687,15 @@ def render_listing_ui():
                 tpl_file.seek(0)
                 size_chart_measurements = extract_all_size_charts_universal(pl_size_charts) if pl_size_charts else {}
                 if is_ajio:
-                    ctx = {'folders': pl_folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'td': int(default_td), 'live_links_cache': {}, 'size_chart_urls': {}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'vision_results': st.session_state['pl_vision_results']}
-                    with st.spinner("🤖 AI Vision + White-Balance Pixel Check & CDN Upload chal raha hai..."):
+                    ctx = {'folders': pl_folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'td': int(default_td), 'live_links_cache': {}, 'size_chart_urls': {}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'vision_results': st.session_state['pl_vision_results'], 'upload_failures': []}
+                    with st.spinner("🤖 AI Vision + White-Balance Pixel Check chal raha hai..."):
                         for fld in pl_folders:
                             base_sku = pl_clean_sku_name(fld)
                             if base_sku not in ctx['vision_results'] and pl_zip_images.get(fld):
                                 v_res, provider = pl_multi_ai_vision_detect(pl_zip_images[fld][0][1], pl_zip_images[fld][0][0], folder_hint=fld, all_img_tuples=pl_zip_images[fld])
                                 if v_res: v_res['ai_source'] = provider; ctx['vision_results'][base_sku] = v_res
-                    if pl_zip_images or pl_size_charts:
-                        with st.spinner("⚡ Images ko ImgBB CDN par high-speed parallel upload kiya ja raha hai..."):
+                    if auto_cdn and (pl_zip_images or pl_size_charts):
+                        with st.spinner("⚡ Images ko ImgBB CDN par high-speed parallel upload kiya ja raha hai (10-Key Auto-Rotation)..."):
                             batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache)
                     out_bytes, preview_data, total_added, target_sheet = pl_run_perfect_ajio_listing(tpl_file, pl_zip_images, size_chart_measurements, ctx)
                     st.success(f"🎉 Listing complete! Total **{total_added}** variants add hue (`{target_sheet}`).")
@@ -3714,6 +3704,8 @@ def render_listing_ui():
                     out_ext = ext if ext.lower() in ['.xlsm', '.xlsx'] else '.xlsx'
                     out_name = f"{base_name}_PERFECT_LISTED{out_ext}"
                     st.download_button("📥 Download Filled Marketplace File", data=out_bytes, file_name=out_name, mime=_mime_for(out_name), type="primary")
+                    if ctx.get('upload_failures'):
+                        show_upload_issue_popup(ctx['upload_failures'], out_bytes, out_name)
                 else:
                     folders = pl_folders if pl_folders else manual_list
                     valid_keys = {clean_sku_name(f) for f in folders}
@@ -3725,10 +3717,10 @@ def render_listing_ui():
                             vr.update(new_res)
                     st.session_state['vision_results'] = vr
 
-                    ctx = {'folders': folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'dropbox': dropbox_url.strip(), 'live_links_cache': {}, 'size_chart_urls': {}, 'folder_images_count': {f: (len(pl_zip_images[f]) if f in pl_zip_images else 4) for f in folders}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'quantity': int(sc_quantity), 'selling_price': str(sc_selling_price).strip(), 'sc_ship_template': str(sc_ship_template).strip(), 'meesho_return_price': str(meesho_return_price).strip(), 'meesho_gst': int(meesho_gst), 'mp_gst': int(mp_gst), 'td': int(default_td), 'default_category': None, 'vision_results': vr}
+                    ctx = {'folders': folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'dropbox': dropbox_url.strip(), 'live_links_cache': {}, 'size_chart_urls': {}, 'folder_images_count': {f: (len(pl_zip_images[f]) if f in pl_zip_images else 4) for f in folders}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'quantity': int(sc_quantity), 'selling_price': str(sc_selling_price).strip(), 'sc_ship_template': str(sc_ship_template).strip(), 'meesho_return_price': str(meesho_return_price).strip(), 'meesho_gst': int(meesho_gst), 'mp_gst': int(mp_gst), 'td': int(default_td), 'default_category': None, 'vision_results': vr, 'upload_failures': []}
 
-                    if pl_zip_images or pl_size_charts:
-                        with st.spinner("⚡ ZIP folders ki images ko ImgBB API ke thru high-speed parallel upload kiya ja raha hai..."):
+                    if auto_cdn and (pl_zip_images or pl_size_charts):
+                        with st.spinner("⚡ ZIP folders ki images ko ImgBB API ke thru high-speed parallel upload kiya ja raha hai (10-Key Auto-Rotation)..."):
                             batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache)
 
                     out, preview, added = None, [], 0
@@ -3757,6 +3749,8 @@ def render_listing_ui():
                             out_ext = ext if ext.lower() in ['.xlsm', '.xlsx'] else '.xlsx'
                         dl_name = f"{base_name}_FILLED{out_ext}"
                         st.download_button("📥 Download Filled File", data=out, file_name=dl_name, mime=_mime_for(dl_name), type="primary")
+                        if ctx.get('upload_failures'):
+                            show_upload_issue_popup(ctx['upload_failures'], out, dl_name)
             except ValueError as ve: st.error(str(ve))
             except Exception as e:
                 st.error(f"Error: {e}")
