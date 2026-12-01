@@ -1245,7 +1245,8 @@ def resolve_sc_product_type_for_row(ws_sc, sc_prod_type_col, raw_prod_type="", s
     candidates = list(SC_PRODUCT_TYPE_CANDIDATES.get(cat, SC_PRODUCT_TYPE_CANDIDATES['apparel']))
     default_pt = SC_PRODUCT_TYPE.get(cat, 'SHIRT')
     if default_pt not in candidates: candidates.insert(0, default_pt)
-    sheet_clean = re.sub(r'[\s_\-]+', '', str(sheet_name or '').strip().upper())
+    sheet_base = re.sub(r'^template[\s_\-]*', '', str(sheet_name or '').strip(), flags=re.IGNORECASE)
+    sheet_clean = re.sub(r'[\s_\-]+', '', sheet_base.upper())
     if options:
         if sheet_clean:
             for sc_try in (sheet_clean, sheet_clean.rstrip('S'), sheet_clean + 'S'):
@@ -1973,7 +1974,7 @@ def _norm_amazon_key(k):
 VC_TO_SC_KEY_ALIASES = {'vendor_sku#1.value': 'contribution_sku#1.value', 'external_product_id#1.type': 'amzn1.volt.ca.product_id_type', 'external_product_id#1.value': 'amzn1.volt.ca.product_id_value', 'merchant_suggested_asin#1.value': 'amzn1.volt.ca.product_id_value', 'list_price#1.value_with_tax': 'purchasable_offer#1.maximum_retail_price#1.schedule#1.value_with_tax'}
 VC_TO_SC_KEY_FALLBACK_GROUPS = [['apparel_size#1.size_system', 'bottoms_size#1.size_system', 'shirt_size#1.size_system', 'shapewear_size#1.size_system'], ['apparel_size#1.size_class', 'bottoms_size#1.size_class', 'shirt_size#1.size_class', 'shapewear_size#1.size_class'], ['apparel_size#1.size', 'bottoms_size#1.size', 'shirt_size#1.size', 'shapewear_size#1.size'], ['apparel_size#1.size_to', 'bottoms_size#1.size_to', 'shirt_size#1.size_to', 'shapewear_size#1.size_to'], ['apparel_size#1.body_type', 'bottoms_size#1.body_type', 'shirt_size#1.body_type', 'shapewear_size#1.body_type'], ['apparel_size#1.height_type', 'bottoms_size#1.height_type', 'shirt_size#1.height_type', 'shapewear_size#1.height_type']]
 VC_TO_SC_LABEL_ALIASES = {'vendor sku': 'sku', 'maximum retail price (mrp)': 'maximum retail price (sell on amazon, in)', 'external product id type': 'product id type', 'external product id': 'product id', 'merchant suggested asin': 'product id'}
-PARENT_INHERITED_LABELS = {'product type', 'brand name', 'product description', 'bullet point', 'generic keywords', 'fabric type', 'care instructions', 'manufacturer contact information', 'external product information entity', 'external product information', 'seasons', 'packer contact information', 'item weight', 'item weight unit', 'item length', 'item length unit', 'item width', 'item width unit', 'item height', 'item height unit', 'country of origin'}
+PARENT_INHERITED_LABELS = {'product type', 'brand name', 'product description', 'bullet point', 'generic keywords', 'fabric type', 'care instructions', 'manufacturer contact information', 'external product information entity', 'external product information', 'seasons', 'packer contact information', 'item weight', 'item weight unit', 'item length', 'item length unit', 'item width', 'item width unit', 'item height', 'item height unit', 'country of origin', 'are batteries required?', 'dangerous goods regulations'}
 
 def _build_parent_title_from_child(child_title, parent_sku):
     if not child_title: return f"({parent_sku})" if parent_sku else ""
@@ -3095,16 +3096,23 @@ def convert_vc_to_sc(vc_file, sc_file, ctx):
     sc_desc_col = sc_key_to_col.get('product_description#1.value') or sc_lbl_occ_to_col.get(('product description', 1)) or sc_lbl_occ_to_col.get(('description', 1))
     sc_prod_id_type_col = sc_key_to_col.get('amzn1.volt.ca.product_id_type') or sc_lbl_occ_to_col.get(('product id type', 1))
     sc_prod_id_val_col = sc_key_to_col.get('amzn1.volt.ca.product_id_value') or sc_lbl_occ_to_col.get(('product id', 1))
+    sc_model_num_col = sc_key_to_col.get('model_number#1.value') or sc_lbl_occ_to_col.get(('model number', 1))
     sc_model_name_col = sc_key_to_col.get('model_name#1.value') or sc_lbl_occ_to_col.get(('model name', 1))
     sc_condition_col = sc_key_to_col.get('condition_type#1.value') or sc_lbl_occ_to_col.get(('item condition', 1))
     sc_fulfillment_col = sc_key_to_col.get('fulfillment_availability#1.fulfillment_channel_code') or sc_lbl_occ_to_col.get(('fulfillment channel code (in)', 1))
     sc_quantity_col = sc_key_to_col.get('fulfillment_availability#1.quantity') or sc_lbl_occ_to_col.get(('quantity (in)', 1)) or sc_lbl_occ_to_col.get(('quantity', 1))
     sc_shipping_tpl_col = sc_key_to_col.get('merchant_shipping_group#1.value') or sc_lbl_occ_to_col.get(('shipping template (in)', 1))
     sc_color_map_col = sc_key_to_col.get('color#1.standardized_values#1') or sc_lbl_occ_to_col.get(('color map', 1))
+    sc_batt_req_col = sc_key_to_col.get('batteries_required#1.value') or sc_lbl_occ_to_col.get(('are batteries required?', 1))
 
     parent_inherited_sc_cols = {c for c, lbl in sc_col_to_lbl.items() if lbl in PARENT_INHERITED_LABELS}
+
+    # Blank Seller Central template ki data start row (Row 8 / sc_data_r) aur niche ka prefilled example data clear karein
+    # (cell.value = None use kiya hai taaki template ka format, macros aur dropdown validations 100% safe rahein)
+    for r_clr in range(sc_data_r, ws_sc.max_row + 1):
+        for c_clr in range(1, ws_sc.max_column + 1):
+            ws_sc.cell(r_clr, c_clr).value = None
     curr_r = sc_data_r
-    while curr_r <= ws_sc.max_row and ws_sc.cell(curr_r, sc_sku_col).value not in (None, ''): curr_r += 1
 
     vc_listing_sheets = [wb_vc[s] for s in wb_vc.sheetnames if _is_valid_vc_listing_sheet(wb_vc[s])] or [pick_template_sheet(wb_vc)]
     deduped_sku_order, deduped_sku_store, sheets_summary = [], {}, []
@@ -3236,6 +3244,13 @@ def convert_vc_to_sc(vc_file, sc_file, ctx):
     def write_child_row(child_sku, model_str, mapped_cells, src_sheet_name=""):
         nonlocal curr_r, total_written
         for sc_c, val in mapped_cells.items():
+            # Category-agnostic cleanup:
+            # 1) Are batteries required? parent row par inherit hota hai, child par blank rakhein
+            if sc_batt_req_col and sc_c == sc_batt_req_col:
+                continue
+            # 2) Agar VC ka Model Number child SKU se alag hai (mismatch), toh child par blank rakhein
+            if sc_model_num_col and sc_c == sc_model_num_col and str(val).strip().lower() != str(child_sku).strip().lower():
+                continue
             opts = get_dropdown_options_for_column(ws_sc, sc_c)
             if opts: val = smart_pick_dropdown_value(opts, desired=val, header_name=sc_col_to_lbl.get(sc_c, ''))
             ws_sc.cell(curr_r, sc_c).value = val
@@ -3262,10 +3277,15 @@ def convert_vc_to_sc(vc_file, sc_file, ctx):
         for c_sku, m_str, m_cells, sh_title in vc_rows_data: write_child_row(c_sku, m_str, m_cells, sh_title)
         for m_sku in unique_models_ordered: write_parent_row(m_sku)
     else:
-        inserted_parents = set()
+        # Har Parent ke turant niche uske saare Child rows ek saath group karke likhein (category-agnostic)
+        for m_sku in unique_models_ordered:
+            write_parent_row(m_sku)
+            for c_sku, m_str, m_cells, sh_title in vc_rows_data:
+                if m_str == m_sku:
+                    write_child_row(c_sku, m_str, m_cells, sh_title)
         for c_sku, m_str, m_cells, sh_title in vc_rows_data:
-            if m_str and m_str not in inserted_parents: inserted_parents.add(m_str); write_parent_row(m_str)
-            write_child_row(c_sku, m_str, m_cells, sh_title)
+            if not m_str:
+                write_child_row(c_sku, m_str, m_cells, sh_title)
 
     output = io.BytesIO()
     wb_sc.save(output); output.seek(0)
