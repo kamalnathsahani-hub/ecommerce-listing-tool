@@ -7,14 +7,13 @@ import re
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
-from openpyxl.chart import BarChart, Reference
 from openpyxl.comments import Comment
 
-st.set_page_config(page_title="Payment Reco v4.0 — Universal + Direct Marketplace & Ads", layout="wide")
-st.title("📊 Universal Marketplace Payment & Ad Reconciliation (v4.0)")
+st.set_page_config(page_title="Payment Reco v4.1 — Universal + Direct Marketplace & Ads", layout="wide")
+st.title("📊 Universal Marketplace Payment & Ad Reconciliation (v4.1)")
 st.info(
     "✅ Supports: (1) Uniware NFR Reco, (2) Snapdeal Settlement, (3) OMS Guru Order Info, "
-    "(4) Direct Marketplace Orders + Payments + PLA/PCA Ad Reports (CSV/XLSX/ZIP)"
+    "(4) Direct Flipkart / Marketplace Orders + Payments + PLA/PCA Ad Reports (CSV/XLSX/ZIP)"
 )
 
 # --- SIDEBAR SETTINGS ---
@@ -60,47 +59,42 @@ def clean_order_info_mp(ch):
         return "Flipkart"
     return s.strip() if s.strip() else "Other"
 
+def clean_sku_val(val):
+    s = str(val).strip().strip('"').strip("'").strip("`")
+    s = re.sub(r'^"+|"+$', '', s)
+    s = re.sub(r'^SKU:\s*', '', s, flags=re.IGNORECASE)
+    return s.strip() if s.strip() and s.lower() != "nan" else "UNKNOWN_SKU"
+
+def clean_order_item_id(val):
+    s = str(val).strip().strip('"').strip("'").strip("`")
+    s = re.sub(r'^OI:\s*', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'\.0$', '', s)
+    return s.strip()
+
 def get_parent_style(sku):
     return re.sub(
-        r"-(28|30|32|34|36|38|40|42|XS|S|M|L|XL|XXL|3XL)$",
+        r"-(28|30|32|34|36|38|40|42|XS|S|M|L|XL|XXL|2XL|3XL|4XL)$",
         "",
         str(sku),
         flags=re.IGNORECASE
     )
 
-def find_col(cols_lower, candidates):
+def norm_col_key(c):
+    return re.sub(r"\s+", " ", str(c).replace("\n", " ").replace("_", " ")).strip().lower()
+
+def find_col(cols_norm, candidates):
     for cand in candidates:
-        if cand in cols_lower:
-            return cols_lower[cand]
+        c_norm = norm_col_key(cand)
+        if c_norm in cols_norm:
+            return cols_norm[c_norm]
     for cand in candidates:
-        for k, orig in cols_lower.items():
-            if cand in k:
+        c_norm = norm_col_key(cand)
+        for k, orig in cols_norm.items():
+            if c_norm in k:
                 return orig
     return None
 
-def get_return_action_plan(reason_str, ret_rate_pct):
-    r = str(reason_str).lower()
-    if any(k in r for k in ["small", "tight"]):
-        return "📏 Size Too Small: Size chart me +1 inch chest/waist update karein & 'Order 1 Size Up' likhein"
-    elif any(k in r for k in ["large", "loose", "big"]):
-        return "📏 Size Too Large: Garment measurements verify karein & Relaxed/Loose Fit mention karein"
-    elif any(k in r for k in ["different", "wrong", "incorrect"]):
-        return "📦 Wrong Product Sent: Warehouse barcode/SKU sticker mapping check karein & pack-scan mandatory karein"
-    elif any(k in r for k in ["quality", "fabric", "material", "stitch", "tear", "damage", "defect"]):
-        return "🧵 Quality / Defect Issue: Supplier lot ka QC check karein & damaged returns par SPF claim dalein"
-    elif any(k in r for k in ["color", "colour", "shade", "image", "look", "description"]):
-        return "📸 Color / Image Mismatch: True-color photos upload karein & fabric finish clear likhein"
-    elif any(k in r for k in ["mind", "longer needed", "better price", "late"]):
-        return "🚚 Impulse / Late Delivery: Same-day dispatch (SLA) maintain karein"
-    elif "dispute" in r or "overdue" in r:
-        return "⚖️ Payment Disputed/Overdue: Seller portal par ticket raise karke POD/return proof attach karein"
-    else:
-        if ret_rate_pct >= 40:
-            return "🔍 High Return Audit: Top return comments check karke listing title, size chart aur packaging improve karein"
-        return "✅ Monitor: Return comments/settlement status track karein"
-
 def safe_read_csv(raw_bytes):
-    # 1. Decode sample lines to find the actual header row (skips PLA/PCA metadata rows)
     text_sample = ""
     for enc in ("utf-8-sig", "utf-8", "latin1"):
         try:
@@ -118,28 +112,27 @@ def safe_read_csv(raw_bytes):
             max_cols = col_count
             best_skip = idx
 
-    # 2. Try fast C-engine first, then fallback to python engine with on_bad_lines="skip"
     for enc in ("utf-8-sig", "latin1"):
         try:
-            return pd.read_csv(
-                io.BytesIO(raw_bytes),
-                skiprows=best_skip,
-                encoding=enc,
-                low_memory=False
-            )
+            return pd.read_csv(io.BytesIO(raw_bytes), skiprows=best_skip, encoding=enc, low_memory=False)
         except Exception:
             try:
-                return pd.read_csv(
-                    io.BytesIO(raw_bytes),
-                    skiprows=best_skip,
-                    encoding=enc,
-                    engine="python",
-                    on_bad_lines="skip"
-                )
+                return pd.read_csv(io.BytesIO(raw_bytes), skiprows=best_skip, encoding=enc, engine="python", on_bad_lines="skip")
             except Exception:
                 continue
-
     return pd.DataFrame()
+
+def parse_excel_smart(xl, sh_name):
+    # Peek first 5 rows to detect real header row (e.g., Row 2 in Flipkart P AUG.xlsx)
+    preview = xl.parse(sh_name, header=None, nrows=5)
+    if preview.empty or preview.shape[1] < 3:
+        return pd.DataFrame()
+    non_null_counts = preview.notna().sum(axis=1)
+    best_hdr = int(non_null_counts.idxmax())
+    df = xl.parse(sh_name, header=best_hdr)
+    # Drop completely empty rows or Flipkart sub-header row (Row 3 in P AUG)
+    df = df.dropna(how="all")
+    return df
 
 def read_raw_tables(file_obj):
     fname = file_obj.name
@@ -160,7 +153,9 @@ def read_raw_tables(file_obj):
                     elif ilower.endswith((".xlsx", ".xls")):
                         xl = pd.ExcelFile(io.BytesIO(raw_bytes))
                         for sh in xl.sheet_names:
-                            sh_df = xl.parse(sh)
+                            if sh.lower() in ["help", "report help", "summary of report"]:
+                                continue
+                            sh_df = parse_excel_smart(xl, sh)
                             if not sh_df.empty and len(sh_df.columns) >= 3:
                                 tables.append((f"{inner}::{sh}", sh_df))
     elif lower.endswith(".csv"):
@@ -170,75 +165,77 @@ def read_raw_tables(file_obj):
     elif lower.endswith((".xlsx", ".xls")):
         xl = pd.ExcelFile(file_obj)
         for sh in xl.sheet_names:
-            sh_df = xl.parse(sh)
+            if sh.lower() in ["help", "report help", "summary of report"]:
+                continue
+            sh_df = parse_excel_smart(xl, sh)
             if not sh_df.empty and len(sh_df.columns) >= 3:
                 tables.append((f"{fname}::{sh}", sh_df))
     return tables
 
 def classify_table(raw_df, source_name):
-    cols_lower = {str(c).strip().lower(): c for c in raw_df.columns}
+    cols_norm = {norm_col_key(c): c for c in raw_df.columns}
     sname = source_name.lower()
 
     # 1. Existing 3 Reco Formats
-    if "channel code" in cols_lower and "actual net settlement" in cols_lower:
+    if "channel code" in cols_norm and "actual net settlement" in cols_norm:
         return "NFR_RECO"
-    if "actual tp" in cols_lower or ("seller code" in cols_lower and "settled" in cols_lower):
+    if "actual tp" in cols_norm or ("seller code" in cols_norm and "settled" in cols_norm):
         return "SNAPDEAL_RECO"
-    if "channel order id" in cols_lower and "product sku code" in cols_lower:
+    if "channel order id" in cols_norm and "product sku code" in cols_norm:
         return "ORDER_INFO"
 
-    # 2. Ad Reports (PLA / PCA / Sponsored Ads)
-    ad_signals = [
-        "ad spend", "total spend", "spend", "ad_spend", "cost",
-        "direct units", "total converted units", "ad orders", "units sold",
-        "views", "impressions", "clicks", "campaign name", "ad group"
-    ]
-    ad_hits = sum(1 for k in ad_signals if any(k in c for c in cols_lower))
-    if ad_hits >= 3 or any(x in sname for x in ["pla", "pca", "ads", "ad_report", "campaign"]):
-        if any(k in c for c in cols_lower for k in ["spend", "cost", "clicks", "impressions", "views"]):
-            return "DIRECT_ADS"
-
-    # 3. Direct Marketplace Payment / Settlement File
-    pay_signals = [
-        "bank settlement value", "settlement value", "neft id", "settlement ref",
-        "protection fund", "marketplace fee", "commission", "fixed fee", "tcs", "tds"
-    ]
-    pay_hits = sum(1 for k in pay_signals if any(k in c for c in cols_lower))
-    if pay_hits >= 2:
+    # 2. Flipkart / Marketplace Payment Sheet (Orders tab in P AUG.xlsx)
+    if any("bank settlement value" in k for k in cols_norm) and any("order item id" in k or "order id" in k for k in cols_norm):
         return "DIRECT_PAYMENT"
 
-    # 4. Direct Marketplace Order File
-    ord_signals = [
-        "order item id", "order id", "sub order", "order state", "order status",
-        "sku", "fsn", "asin", "seller sku", "ordered on", "order date"
-    ]
-    ord_hits = sum(1 for k in ord_signals if any(k in c for c in cols_lower))
+    # Ignore auxiliary payment sheets (GST_Details, TDS, Fines, etc.) unless they are Orders
+    if "::" in sname and any(x in sname for x in ["::gst_details", "::tds", "::tcs", "::fines", "::storage", "::value added", "::support", "::review", "::insight", "::google ads", "::mp fee", "::ads", "::non_order_spf"]):
+        return "AUX_PAYMENT_SHEET"
+
+    # 3. Ad Reports (PLA / PCA / Sponsored Ads)
+    ad_signals = ["ad spend", "banner spend", "total spend", "direct units", "indirect units", "views", "clicks", "campaign id", "adgroup"]
+    ad_hits = sum(1 for k in ad_signals if any(k in c for c in cols_norm))
+    if ad_hits >= 3:
+        return "DIRECT_ADS"
+
+    # 4. Direct Marketplace Order File (O AUG.xlsx::Orders)
+    ord_signals = ["order item id", "order id", "order item status", "order status", "order state", "sku", "fsn", "asin", "product title", "order date"]
+    ord_hits = sum(1 for k in ord_signals if any(k in c for c in cols_norm))
     if ord_hits >= 3:
         return "DIRECT_ORDER"
 
     return "UNKNOWN"
 
 def parse_ads_table(raw_df, source_name, mp_name):
-    cols_lower = {str(c).strip().lower(): c for c in raw_df.columns}
+    cols_norm = {norm_col_key(c): c for c in raw_df.columns}
     df = raw_df.copy()
 
-    sku_col = find_col(cols_lower, ["sku", "sku id", "seller sku", "product sku", "fsn", "listing id", "asin", "product id"])
-    name_col = find_col(cols_lower, ["product name", "ad name", "campaign name", "title", "listing title"])
-    spend_col = find_col(cols_lower, ["ad spend", "total spend", "spend", "amount spent", "cost"])
-    orders_col = find_col(cols_lower, ["total converted units", "direct units sold", "converted units", "ad orders", "units sold", "orders", "conversions"])
-    rev_col = find_col(cols_lower, ["total revenue", "direct revenue", "ad revenue", "revenue", "sales", "gmv"])
-    imp_col = find_col(cols_lower, ["views", "impressions"])
-    clk_col = find_col(cols_lower, ["clicks"])
+    sku_col = find_col(cols_norm, ["sku id", "sku", "seller sku", "product sku", "fsn", "ad group name", "adgroup name", "campaign name"])
+    name_col = find_col(cols_norm, ["product name", "adgroup name", "ad group name", "campaign name", "title"])
+    spend_col = find_col(cols_norm, ["ad spend", "banner spend", "total spend", "spend", "cost"])
+    dir_ord_col = find_col(cols_norm, ["direct units sold", "direct units", "total converted units", "ad orders", "units sold", "orders"])
+    ind_ord_col = find_col(cols_norm, ["indirect units sold", "indirect units"])
+    rev_col = find_col(cols_norm, ["total revenue", "direct revenue", "ad revenue", "revenue", "sales"])
+    ind_rev_col = find_col(cols_norm, ["indirect revenue"])
+    imp_col = find_col(cols_norm, ["views", "impressions"])
+    clk_col = find_col(cols_norm, ["clicks"])
 
     ad_norm = pd.DataFrame(index=df.index)
     ad_norm["Marketplace"] = mp_name
     ad_norm["Ad_Source"] = "PCA" if "pca" in source_name.lower() else ("PLA" if "pla" in source_name.lower() else "ADS")
-    ad_norm["SKU_Code"] = df[sku_col].fillna("UNKNOWN_SKU").astype(str).str.strip() if sku_col else "UNKNOWN_SKU"
+    ad_norm["SKU_Code"] = df[sku_col].apply(clean_sku_val) if sku_col else "UNKNOWN_SKU"
     ad_norm["Product_Name"] = df[name_col].fillna("Ad Product").astype(str).str.strip() if name_col else ad_norm["SKU_Code"]
     ad_norm["Parent_Style"] = ad_norm["SKU_Code"].apply(get_parent_style)
     ad_norm["Ad_Spend"] = pd.to_numeric(df[spend_col], errors="coerce").fillna(0.0) if spend_col else 0.0
-    ad_norm["Ad_Orders"] = pd.to_numeric(df[orders_col], errors="coerce").fillna(0.0) if orders_col else 0.0
-    ad_norm["Ad_Revenue"] = pd.to_numeric(df[rev_col], errors="coerce").fillna(0.0) if rev_col else 0.0
+
+    dir_orders = pd.to_numeric(df[dir_ord_col], errors="coerce").fillna(0.0) if dir_ord_col else 0.0
+    ind_orders = pd.to_numeric(df[ind_ord_col], errors="coerce").fillna(0.0) if ind_ord_col else 0.0
+    ad_norm["Ad_Orders"] = dir_orders + ind_orders
+
+    dir_rev = pd.to_numeric(df[rev_col], errors="coerce").fillna(0.0) if rev_col else 0.0
+    ind_rev = pd.to_numeric(df[ind_rev_col], errors="coerce").fillna(0.0) if ind_rev_col else 0.0
+    ad_norm["Ad_Revenue"] = dir_rev + ind_rev
+
     ad_norm["Impressions"] = pd.to_numeric(df[imp_col], errors="coerce").fillna(0.0) if imp_col else 0.0
     ad_norm["Clicks"] = pd.to_numeric(df[clk_col], errors="coerce").fillna(0.0) if clk_col else 0.0
 
@@ -248,61 +245,58 @@ def parse_ads_table(raw_df, source_name, mp_name):
 def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
     if order_dfs:
         ord_raw = pd.concat(order_dfs, ignore_index=True)
-        o_cols = {str(c).strip().lower(): c for c in ord_raw.columns}
-        o_id_col = find_col(o_cols, ["order item id", "sub order id", "suborder code", "order id", "amazon-order-id"])
-        o_main_id = find_col(o_cols, ["order id", "amazon-order-id", "order item id"])
-        o_sku = find_col(o_cols, ["sku", "seller sku", "product sku", "sku id", "fsn", "asin"])
-        o_name = find_col(o_cols, ["product", "product name", "title", "item name"])
-        o_status = find_col(o_cols, ["order state", "order status", "status", "item status"])
-        o_ret_type = find_col(o_cols, ["return type", "return sub-type", "cancellation type"])
-        o_ret_reason = find_col(o_cols, ["return reason", "cancellation reason", "reason"])
-        o_date = find_col(o_cols, ["ordered on", "order date", "purchase-date", "created date"])
-        o_del_date = find_col(o_cols, ["delivery date", "delivered on", "order delivery date"])
-        o_ret_date = find_col(o_cols, ["return date", "return requested on", "return created date"])
-        o_qty = find_col(o_cols, ["quantity", "qty", "item quantity"])
-        o_price = find_col(o_cols, ["total", "selling price", "invoice amount", "item price", "sale amount", "order amount"])
-        o_inv = find_col(o_cols, ["invoice no", "invoice number", "buyer invoice id"])
-        o_trk = find_col(o_cols, ["tracking id", "awb", "shipment id"])
+        o_cols = {norm_col_key(c): c for c in ord_raw.columns}
+        o_id_col = find_col(o_cols, ["order item id", "sub order id", "suborder code", "order id"])
+        o_main_id = find_col(o_cols, ["order id", "order item id"])
+        o_sku = find_col(o_cols, ["sku", "seller sku", "product sku", "sku id", "fsn"])
+        o_name = find_col(o_cols, ["product title", "product name", "title", "product"])
+        o_status = find_col(o_cols, ["order item status", "order state", "order status", "status"])
+        o_ret_reason = find_col(o_cols, ["return reason", "return sub reason", "cancellation reason"])
+        o_date = find_col(o_cols, ["order date", "ordered on", "created date"])
+        o_del_date = find_col(o_cols, ["order delivery date", "delivery date", "delivered on"])
+        o_ret_date = find_col(o_cols, ["order return approval date", "return date"])
+        o_qty = find_col(o_cols, ["quantity", "qty"])
+        o_price = find_col(o_cols, ["sale amount", "selling price", "invoice amount", "total"])
+        o_trk = find_col(o_cols, ["delivery tracking id", "tracking id", "awb"])
 
         odf = pd.DataFrame(index=ord_raw.index)
-        odf["Join_Key"] = ord_raw[o_id_col].astype(str).str.strip().str.lstrip("'").str.lstrip("`") if o_id_col else ""
-        odf["Order_ID"] = ord_raw[o_main_id].astype(str).str.strip().str.lstrip("'") if o_main_id else odf["Join_Key"]
+        odf["Join_Key"] = ord_raw[o_id_col].apply(clean_order_item_id) if o_id_col else ""
+        odf["Order_ID"] = ord_raw[o_main_id].astype(str).str.strip() if o_main_id else odf["Join_Key"]
         odf["Sub_Order_ID"] = odf["Join_Key"]
-        odf["SKU_Code"] = ord_raw[o_sku].fillna("UNKNOWN_SKU").astype(str).str.strip() if o_sku else "UNKNOWN_SKU"
-        odf["Product_Name"] = ord_raw[o_name].fillna("Product").astype(str).str.strip() if o_name else odf["SKU_Code"]
+        odf["SKU_Code"] = ord_raw[o_sku].apply(clean_sku_val) if o_sku else "UNKNOWN_SKU"
+        odf["Product_Name"] = ord_raw[o_name].fillna("Product").astype(str).str.replace('"', '', regex=False).str.strip() if o_name else odf["SKU_Code"]
         odf["Raw_Status"] = ord_raw[o_status].fillna("").astype(str).str.strip() if o_status else ""
-        odf["Return_Type_Raw"] = ord_raw[o_ret_type].fillna("").astype(str).str.strip() if o_ret_type else ""
         odf["Return_Reason"] = ord_raw[o_ret_reason].fillna("Not Specified").astype(str).str.strip() if o_ret_reason else "Not Specified"
         odf["Order_Date"] = ord_raw[o_date] if o_date else ""
         odf["Delivery_Date"] = ord_raw[o_del_date] if o_del_date else ""
         odf["Return_Date"] = ord_raw[o_ret_date] if o_ret_date else ""
         odf["Qty"] = pd.to_numeric(ord_raw[o_qty], errors="coerce").fillna(1.0) if o_qty else 1.0
         odf["Gross_Sale"] = pd.to_numeric(ord_raw[o_price], errors="coerce").fillna(0.0) if o_price else 0.0
-        odf["Invoice_No"] = ord_raw[o_inv].fillna("").astype(str) if o_inv else ""
+        odf["Invoice_No"] = ""
         odf["Tracking_ID"] = ord_raw[o_trk].fillna("").astype(str) if o_trk else ""
-        odf = odf[odf["Join_Key"] != ""].drop_duplicates(subset=["Join_Key"], keep="last")
+        odf = odf[(odf["Join_Key"] != "") & (odf["Join_Key"].str.lower() != "nan")].drop_duplicates(subset=["Join_Key"], keep="last")
     else:
         odf = pd.DataFrame()
 
     if payment_dfs:
         pay_raw = pd.concat(payment_dfs, ignore_index=True)
-        p_cols = {str(c).strip().lower(): c for c in pay_raw.columns}
-        p_id_col = find_col(p_cols, ["order item id", "sub order id", "suborder code", "order id"])
-        p_settle = find_col(p_cols, ["bank settlement value", "settlement value", "net settlement", "settled amount", "total settlement"])
-        p_pf = find_col(p_cols, ["protection fund", "spf", "claim", "compensation", "seller protection"])
-        p_sale = find_col(p_cols, ["sale amount", "order amount", "item price", "gross sale"])
+        p_cols = {norm_col_key(c): c for c in pay_raw.columns}
+        p_id_col = find_col(p_cols, ["order item id", "sub order id", "order id"])
+        p_settle = find_col(p_cols, ["bank settlement value", "settlement value", "net settlement"])
+        p_pf = find_col(p_cols, ["protection fund", "spf", "claim", "compensation"])
+        p_sale = find_col(p_cols, ["sale amount", "order amount", "item price"])
         p_ret_type = find_col(p_cols, ["return type", "order type", "transaction type"])
         p_sku = find_col(p_cols, ["seller sku", "sku", "sku id", "fsn"])
 
         pdf = pd.DataFrame(index=pay_raw.index)
-        pdf["Join_Key"] = pay_raw[p_id_col].astype(str).str.strip().str.lstrip("'").str.lstrip("`") if p_id_col else ""
+        pdf["Join_Key"] = pay_raw[p_id_col].apply(clean_order_item_id) if p_id_col else ""
         pdf["Actual_Settlement"] = pd.to_numeric(pay_raw[p_settle], errors="coerce").fillna(0.0) if p_settle else 0.0
         pdf["Protection_Fund"] = pd.to_numeric(pay_raw[p_pf], errors="coerce").fillna(0.0) if p_pf else 0.0
         pdf["Pay_Sale_Amt"] = pd.to_numeric(pay_raw[p_sale], errors="coerce").fillna(0.0) if p_sale else 0.0
         pdf["Pay_Return_Type"] = pay_raw[p_ret_type].fillna("").astype(str).str.strip() if p_ret_type else ""
-        pdf["Pay_SKU"] = pay_raw[p_sku].fillna("UNKNOWN_SKU").astype(str).str.strip() if p_sku else "UNKNOWN_SKU"
+        pdf["Pay_SKU"] = pay_raw[p_sku].apply(clean_sku_val) if p_sku else "UNKNOWN_SKU"
 
-        pdf = pdf[pdf["Join_Key"] != ""].groupby("Join_Key", as_index=False).agg({
+        pdf = pdf[(pdf["Join_Key"] != "") & (pdf["Join_Key"].str.lower() != "nan")].groupby("Join_Key", as_index=False).agg({
             "Actual_Settlement": "sum",
             "Protection_Fund": "sum",
             "Pay_Sale_Amt": "max",
@@ -313,27 +307,17 @@ def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
         pdf = pd.DataFrame(columns=["Join_Key", "Actual_Settlement", "Protection_Fund", "Pay_Sale_Amt", "Pay_Return_Type", "Pay_SKU"])
 
     if not odf.empty and not pdf.empty:
-        merged = odf.merge(pdf, on="Join_Key", how="outer")
-        merged["SKU_Code"] = merged["SKU_Code"].fillna(merged["Pay_SKU"]).fillna("UNKNOWN_SKU")
-        merged["Product_Name"] = merged["Product_Name"].fillna(merged["SKU_Code"])
-        merged["Order_ID"] = merged["Order_ID"].fillna(merged["Join_Key"])
-        merged["Sub_Order_ID"] = merged["Sub_Order_ID"].fillna(merged["Join_Key"])
-        merged["Gross_Sale"] = merged["Gross_Sale"].fillna(merged["Pay_Sale_Amt"]).fillna(0.0)
-        merged["Qty"] = merged["Qty"].fillna(1.0)
+        merged = odf.merge(pdf, on="Join_Key", how="left")
+        merged["SKU_Code"] = merged["SKU_Code"].replace("UNKNOWN_SKU", np.nan).fillna(merged["Pay_SKU"]).fillna("UNKNOWN_SKU")
+        merged["Gross_Sale"] = np.where(merged["Gross_Sale"] > 0, merged["Gross_Sale"], merged["Pay_Sale_Amt"].fillna(0.0))
         merged["Actual_Settlement"] = merged["Actual_Settlement"].fillna(0.0)
         merged["Protection_Fund"] = merged["Protection_Fund"].fillna(0.0)
-        merged["Raw_Status"] = merged["Raw_Status"].fillna(merged["Pay_Return_Type"]).fillna("")
-        merged["Return_Type_Raw"] = merged["Return_Type_Raw"].fillna(merged["Pay_Return_Type"]).fillna("")
-        merged["Return_Reason"] = merged["Return_Reason"].fillna("Not Specified")
-        merged["Order_Date"] = merged["Order_Date"].fillna("")
-        merged["Delivery_Date"] = merged["Delivery_Date"].fillna("")
-        merged["Return_Date"] = merged["Return_Date"].fillna("")
-        merged["Invoice_No"] = merged["Invoice_No"].fillna("")
-        merged["Tracking_ID"] = merged["Tracking_ID"].fillna("")
+        merged["Return_Type_Raw"] = merged["Pay_Return_Type"].fillna("")
     elif not odf.empty:
         merged = odf.copy()
         merged["Actual_Settlement"] = 0.0
         merged["Protection_Fund"] = 0.0
+        merged["Return_Type_Raw"] = ""
     else:
         merged = pdf.copy()
         merged["Order_ID"] = merged["Join_Key"]
@@ -355,7 +339,7 @@ def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
     rt_u = merged["Return_Type_Raw"].astype(str).str.upper()
 
     is_cancelled = st_u.str.contains("CANCEL")
-    is_rto = (~is_cancelled) & (st_u.str.contains("RTO|COURIER_RETURN|COURIER RETURN") | rt_u.str.contains("COURIER|RTO"))
+    is_rto = (~is_cancelled) & (st_u.str.contains("RTO|COURIER") | rt_u.str.contains("COURIER|RTO"))
     is_cir = (~is_cancelled) & (~is_rto) & (st_u.str.contains("RETURN") | rt_u.str.contains("CUSTOMER|CIR"))
     is_in_transit = (~is_cancelled) & (~is_rto) & (~is_cir) & st_u.str.contains("SHIP|DISPATCH|PACK|READY|TRANSIT|APPROVED|NEW")
 
@@ -403,22 +387,17 @@ def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
     return norm
 
 def detect_and_normalize_legacy(raw_df, fmt_type):
-    cols_lower = {str(c).strip().lower(): c for c in raw_df.columns}
-
+    cols_lower = {norm_col_key(c): c for c in raw_df.columns}
     if fmt_type == "NFR_RECO":
         df = raw_df.copy()
         ch_col = cols_lower["channel code"]
-        df["Marketplace"] = df[ch_col].astype(str).str.strip().str.upper().map(
-            lambda x: CHANNEL_DISPLAY_MAP.get(x, x)
-        )
+        df["Marketplace"] = df[ch_col].astype(str).str.strip().str.upper().map(lambda x: CHANNEL_DISPLAY_MAP.get(x, x))
         st_col = cols_lower.get("order status")
         rt_col = cols_lower.get("return type")
         fr_col = cols_lower.get("forward reco status")
-
         order_st = df[st_col].astype(str).str.strip().str.upper() if st_col else pd.Series("", index=df.index)
         ret_type = df[rt_col].astype(str).str.strip().str.upper() if rt_col else pd.Series("NONE", index=df.index)
         fwd_reco = df[fr_col].astype(str).str.strip().str.upper() if fr_col else pd.Series("", index=df.index)
-
         act_settle = pd.to_numeric(df[cols_lower["actual net settlement"]], errors="coerce").fillna(0.0)
         exp_settle = pd.to_numeric(df[cols_lower["expected net settlement"]], errors="coerce").fillna(0.0) if "expected net settlement" in cols_lower else pd.Series(0.0, index=df.index)
         cost_price = pd.to_numeric(df[cols_lower["cost price"]], errors="coerce").fillna(0.0) if "cost price" in cols_lower else pd.Series(0.0, index=df.index)
@@ -441,7 +420,7 @@ def detect_and_normalize_legacy(raw_df, fmt_type):
         norm["Order_Date"] = df[cols_lower["channel created time"]] if "channel created time" in cols_lower else ""
         norm["Delivery_Date"] = df[cols_lower["channel delivered time"]] if "channel delivered time" in cols_lower else ""
         norm["Return_Date"] = df[cols_lower["return initiated date"]] if "return initiated date" in cols_lower else ""
-        norm["SKU_Code"] = df[cols_lower["sku code"]].fillna("UNKNOWN_SKU").astype(str).str.strip() if "sku code" in cols_lower else "UNKNOWN_SKU"
+        norm["SKU_Code"] = df[cols_lower["sku code"]].apply(clean_sku_val) if "sku code" in cols_lower else "UNKNOWN_SKU"
         norm["Product_Name"] = norm["SKU_Code"]
         norm["Parent_Style"] = norm["SKU_Code"].apply(get_parent_style)
         norm["Qty"] = sale_qty
@@ -452,92 +431,20 @@ def detect_and_normalize_legacy(raw_df, fmt_type):
         norm["Effective_COGS"] = cost_price
         norm["Protection_Fund"] = pf_val
         norm["Loss_Initiated_Flag"] = False
-        norm["Status_Bucket"] = np.where(
-            is_cancelled, "Cancelled",
-            np.where(is_rto, "RTO",
-            np.where(is_cir, "Customer Return",
-            np.where(is_in_transit, "In-Transit / Active", "Delivered (Success)")))
-        )
+        norm["Status_Bucket"] = np.where(is_cancelled, "Cancelled", np.where(is_rto, "RTO", np.where(is_cir, "Customer Return", np.where(is_in_transit, "In-Transit / Active", "Delivered (Success)"))))
         norm["Raw_Status"] = order_st + " (" + ret_type + ")"
         norm["Return_Charge"] = np.where(act_settle < 0, -act_settle, np.where(is_cir & (act_settle > 0), np.abs(exp_settle), 0.0))
         norm["RTO_Charge"] = np.where(is_rto, np.abs(act_settle), 0.0)
         norm["Good_Return_Qty"] = np.where(is_cir | is_rto, ret_qty, 0.0)
         norm["Bad_Return_Qty"] = 0.0
         norm["Bad_Return_Loss"] = 0.0
-        rem_col = cols_lower.get("return remarks")
-        rev_col = cols_lower.get("reverse reco status")
-        rem_s = df[rem_col].fillna("").astype(str).str.strip() if rem_col else pd.Series("", index=df.index)
-        rev_s = df[rev_col].fillna("").astype(str).str.strip() if rev_col else pd.Series("", index=df.index)
-        norm["Return_Reason"] = np.where(rem_s != "", rem_s, np.where(rev_s != "", "CIR (" + rev_s + ")", "Customer Return (CIR)"))
-        norm["Tracking_ID"] = df[cols_lower["order code"]].astype(str) if "order code" in cols_lower else ""
-        norm["Is_Unpaid_Delivered"] = (norm["Status_Bucket"] == "Delivered (Success)") & ((act_settle == 0) | (fwd_reco.isin(["PAYMENT_DISPUTED", "PAYMENT_OVERDUE", "AWAITING_PAYMENT"])))
-        norm["Pending_Payout_Amt"] = np.where(act_settle == 0, exp_settle, np.maximum(exp_settle - act_settle, 0.0))
+        norm["Return_Reason"] = "Customer Return (CIR)"
+        norm["Tracking_ID"] = ""
+        norm["Is_Unpaid_Delivered"] = (norm["Status_Bucket"] == "Delivered (Success)") & (act_settle == 0)
+        norm["Pending_Payout_Amt"] = np.where(act_settle == 0, exp_settle, 0.0)
         norm["Delivered_Profit"] = np.where(norm["Status_Bucket"] == "Delivered (Success)", np.where(act_settle != 0, act_settle, exp_settle) - cost_price, 0.0)
         return norm
-
-    elif fmt_type == "SNAPDEAL_RECO":
-        df = raw_df.copy()
-        if "seller code" in cols_lower:
-            sc_s = df[cols_lower["seller code"]].astype(str).str.strip().str.upper()
-            if (sc_s == "S08163").any():
-                df = df[sc_s == "S08163"].copy()
-        st_col = cols_lower["order status"]
-        df = df[df[st_col].notna() & (df[st_col].astype(str).str.strip() != "")].copy()
-        order_st = df[st_col].astype(str).str.strip().str.upper()
-        pay_st = df[cols_lower["payment status"]].astype(str).str.strip().str.upper() if "payment status" in cols_lower else pd.Series("", index=df.index)
-        act_col = cols_lower.get("actual tp", cols_lower.get("settled"))
-        exp_col = cols_lower.get("our tp", cols_lower.get("unsettled"))
-        act_val = pd.to_numeric(df[act_col], errors="coerce").fillna(0.0) if act_col else pd.Series(0.0, index=df.index)
-        exp_val = pd.to_numeric(df[exp_col], errors="coerce").fillna(0.0) if exp_col else pd.Series(0.0, index=df.index)
-        cost_val = pd.to_numeric(df[cols_lower["cost price"]], errors="coerce").fillna(0.0) if "cost price" in cols_lower else pd.Series(0.0, index=df.index)
-        pf_val = pd.to_numeric(df[cols_lower["claims & compensation"]], errors="coerce").fillna(0.0) if "claims & compensation" in cols_lower else pd.Series(0.0, index=df.index)
-        sale_amt = pd.to_numeric(df[cols_lower["order amount"]], errors="coerce").fillna(0.0) if "order amount" in cols_lower else pd.Series(0.0, index=df.index)
-        rpr_chg = pd.to_numeric(df[cols_lower["rpr charges (h)"]], errors="coerce").fillna(0.0) if "rpr charges (h)" in cols_lower else pd.Series(0.0, index=df.index)
-        rto_chg = pd.to_numeric(df[cols_lower["rto charges (i)"]], errors="coerce").fillna(0.0) if "rto charges (i)" in cols_lower else pd.Series(0.0, index=df.index)
-
-        is_cancelled = order_st.str.contains("CANCEL") | (pay_st == "CANCELLED ORDER")
-        is_rto = (~is_cancelled) & order_st.isin(["COURIER RETURN", "RTO"])
-        is_cir = (~is_cancelled) & order_st.isin(["CUSTOMER RETURN", "CIR"])
-        is_loss = (~is_cancelled) & (~is_rto) & (~is_cir) & (order_st == "LOSS INITIATED")
-
-        sku_col = cols_lower.get("uni sku", cols_lower.get("sku"))
-        pname_col = cols_lower.get("product name", sku_col)
-
-        norm = pd.DataFrame(index=df.index)
-        norm["Source_Format"] = "SNAPDEAL_RECO"
-        norm["Marketplace"] = "Snapdeal"
-        norm["Order_ID"] = df[cols_lower["suborder code"]].astype(str) if "suborder code" in cols_lower else ""
-        norm["Sub_Order_ID"] = norm["Order_ID"]
-        norm["Invoice_No"] = df[cols_lower["supc"]].astype(str) if "supc" in cols_lower else ""
-        norm["Order_Date"] = df[cols_lower["order_date"]] if "order_date" in cols_lower else ""
-        norm["Delivery_Date"] = df[cols_lower["del_date"]] if "del_date" in cols_lower else ""
-        norm["Return_Date"] = df[cols_lower["rpr_date"]] if "rpr_date" in cols_lower else ""
-        norm["SKU_Code"] = df[sku_col].fillna("UNKNOWN_SKU").astype(str).str.strip() if sku_col else "UNKNOWN_SKU"
-        norm["Product_Name"] = df[pname_col].fillna("Snapdeal Product").astype(str).str.strip() if pname_col else "Snapdeal Product"
-        norm["Parent_Style"] = norm["SKU_Code"].apply(get_parent_style)
-        norm["Qty"] = 1.0
-        norm["Gross_Sale"] = sale_amt
-        norm["Actual_Settlement"] = act_val
-        norm["Expected_Settlement"] = exp_val
-        norm["Unit_COGS"] = cost_val
-        norm["Effective_COGS"] = cost_val
-        norm["Protection_Fund"] = pf_val
-        norm["Loss_Initiated_Flag"] = is_loss
-        norm["Status_Bucket"] = np.where(is_cancelled, "Cancelled", np.where(is_rto, "RTO", np.where(is_cir, "Customer Return", np.where(is_loss, "Loss Initiated", "Delivered (Success)"))))
-        norm["Raw_Status"] = order_st
-        norm["Return_Charge"] = np.where(act_val < 0, -act_val, np.where(is_cir & (act_val > 0), np.abs(exp_val), np.abs(rpr_chg)))
-        norm["RTO_Charge"] = np.where(is_rto, np.abs(act_val) + np.abs(rto_chg), 0.0)
-        norm["Good_Return_Qty"] = np.where(is_cir | is_rto, 1.0, 0.0)
-        norm["Bad_Return_Qty"] = np.where(is_loss, 1.0, 0.0)
-        norm["Bad_Return_Loss"] = np.where(is_loss, cost_val, 0.0)
-        norm["Return_Reason"] = np.where(is_loss, "Courier Loss Initiated (Claimable)", np.where(is_cir, "Customer Return (RPR)", "Courier Return (RTO)"))
-        norm["Tracking_ID"] = norm["Order_ID"]
-        norm["Is_Unpaid_Delivered"] = (norm["Status_Bucket"] == "Delivered (Success)") & (act_val == 0)
-        norm["Pending_Payout_Amt"] = np.where(act_val == 0, exp_val, 0.0)
-        norm["Delivered_Profit"] = np.where(norm["Status_Bucket"] == "Delivered (Success)", np.where(act_val != 0, act_val, exp_val) - cost_val, 0.0)
-        return norm
-
-    else:  # ORDER_INFO
+    else:
         df = raw_df.copy()
         num_cols = ["Total", "Expected Payment", "Cost of Goods", "Calc Last Purchase Price", "Qty", "Expected Profit", "Return Good Qty", "Return Bad Qty", "Reverse Shipping Fee", "Settlement Amount"]
         for col in num_cols:
@@ -552,16 +459,16 @@ def detect_and_normalize_legacy(raw_df, fmt_type):
         bad_loss = df["Return Bad Qty"] * df["Calc Last Purchase Price"]
 
         norm = pd.DataFrame(index=df.index)
-        norm["Source_Format"] = "ORDER_INFO"
+        norm["Source_Format"] = fmt_type
         norm["Marketplace"] = df["Channel Name"].apply(clean_order_info_mp) if "Channel Name" in df.columns else "Marketplace"
         norm["Order_ID"] = df["Channel Order Id"].astype(str) if "Channel Order Id" in df.columns else ""
         norm["Sub_Order_ID"] = df["Channel Sub Order Id"].astype(str) if "Channel Sub Order Id" in df.columns else ""
-        norm["Invoice_No"] = df["Invoice Number"].fillna("").astype(str) if "Invoice Number" in df.columns else ""
+        norm["Invoice_No"] = ""
         norm["Order_Date"] = df["Order Date"] if "Order Date" in df.columns else ""
         norm["Delivery_Date"] = df["Delivery Date"] if "Delivery Date" in df.columns else ""
         norm["Return_Date"] = df["Return Date"] if "Return Date" in df.columns else ""
-        norm["SKU_Code"] = df["Product Sku Code"].fillna("UNKNOWN_SKU").astype(str).str.strip() if "Product Sku Code" in df.columns else "UNKNOWN_SKU"
-        norm["Product_Name"] = df["Product Name"].fillna("Unknown Product").astype(str).str.strip() if "Product Name" in df.columns else "Product"
+        norm["SKU_Code"] = df["Product Sku Code"].apply(clean_sku_val) if "Product Sku Code" in df.columns else "UNKNOWN_SKU"
+        norm["Product_Name"] = df["Product Name"].fillna("Product").astype(str).str.strip() if "Product Name" in df.columns else "Product"
         norm["Parent_Style"] = norm["SKU_Code"].apply(get_parent_style)
         norm["Qty"] = df["Qty"]
         norm["Gross_Sale"] = df["Total"]
@@ -578,10 +485,9 @@ def detect_and_normalize_legacy(raw_df, fmt_type):
         norm["Good_Return_Qty"] = df["Return Good Qty"]
         norm["Bad_Return_Qty"] = df["Return Bad Qty"]
         norm["Bad_Return_Loss"] = bad_loss
-        norm["Return_Reason"] = df["Return Reason"].fillna("Not Specified").astype(str).str.strip() if "Return Reason" in df.columns else "Not Specified"
-        norm["Tracking_ID"] = df["Shipment Tracker"].fillna("").astype(str) if "Shipment Tracker" in df.columns else ""
-        pay_rec = df["Payment Received"].fillna("No").astype(str).str.strip().str.lower() if "Payment Received" in df.columns else pd.Series("no", index=df.index)
-        norm["Is_Unpaid_Delivered"] = (norm["Status_Bucket"] == "Delivered (Success)") & (pay_rec != "yes")
+        norm["Return_Reason"] = "Not Specified"
+        norm["Tracking_ID"] = ""
+        norm["Is_Unpaid_Delivered"] = (norm["Status_Bucket"] == "Delivered (Success)") & (norm["Actual_Settlement"] == 0)
         norm["Pending_Payout_Amt"] = np.where(norm["Is_Unpaid_Delivered"], df["Expected Payment"], 0.0)
         norm["Delivered_Profit"] = np.where(norm["Status_Bucket"] == "Delivered (Success)", df["Expected Profit"], 0.0)
         return norm
@@ -603,16 +509,15 @@ def apply_cost_file(df, cost_file):
         cdf = safe_read_csv(cost_file.read())
     else:
         cdf = pd.read_excel(cost_file)
-    c_cols = {str(c).strip().lower(): c for c in cdf.columns}
-    sku_c = find_col(c_cols, ["sku_code", "sku", "sku code", "seller sku"])
-    cost_c = find_col(c_cols, ["unit_cost", "cost", "cost price", "purchase price", "cogs"])
+    c_cols = {norm_col_key(c): c for c in cdf.columns}
+    sku_c = find_col(c_cols, ["sku code", "sku", "seller sku"])
+    cost_c = find_col(c_cols, ["unit cost", "cost", "cost price", "purchase price", "cogs"])
     if not sku_c or not cost_c:
         st.error("❌ Cost file me 'SKU_Code' aur 'Unit_Cost' columns nahi mile.")
         return df
-    cost_map = dict(zip(cdf[sku_c].astype(str).str.strip(), pd.to_numeric(cdf[cost_c], errors="coerce").fillna(0.0)))
+    cost_map = dict(zip(cdf[sku_c].apply(clean_sku_val), pd.to_numeric(cdf[cost_c], errors="coerce").fillna(0.0)))
     df = df.copy()
-    mapped_unit = df["SKU_Code"].map(cost_map).fillna(df["Unit_COGS"])
-    df["Unit_COGS"] = mapped_unit
+    df["Unit_COGS"] = df["SKU_Code"].map(cost_map).fillna(df["Unit_COGS"])
     df["Effective_COGS"] = df["Unit_COGS"] * df["Qty"]
     df["Delivered_Profit"] = np.where(
         df["Status_Bucket"] == "Delivered (Success)",
@@ -718,12 +623,10 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
     FONT_GREEN = Font(name="Calibri", size=10, bold=True, color="22543D")
 
     FILL_NAVY = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
-    FILL_SLATE = PatternFill(start_color="2C5282", end_color="2C5282", fill_type="solid")
     FILL_PEACH = PatternFill(start_color="FBD38D", end_color="FBD38D", fill_type="solid")
     FILL_MINT = PatternFill(start_color="C6F6D5", end_color="C6F6D5", fill_type="solid")
     FILL_RED_SOFT = PatternFill(start_color="FED7D7", end_color="FED7D7", fill_type="solid")
     FILL_BLUE_SOFT = PatternFill(start_color="BEE3F8", end_color="BEE3F8", fill_type="solid")
-    FILL_TOTAL = PatternFill(start_color="EDF2F7", end_color="EDF2F7", fill_type="solid")
 
     BORDER_CELL = Border(
         left=Side(style="thin", color="CBD5E0"), right=Side(style="thin", color="CBD5E0"),
@@ -736,7 +639,6 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
 
     ordered_mps = list(df["Marketplace"].unique())
 
-    # 1. CHANNEL-WISE RECO TABS
     for mp in ordered_mps:
         sub = df[df["Marketplace"] == mp].copy()
         tab_title = f"{mp} {month_tag}"[:31]
@@ -759,9 +661,7 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
         pf_cnt = len(pf_rows)
         spf_cogs = round(abs(pf_rows["Effective_COGS"].sum()))
 
-        mp_ad_spend = 0.0
-        if ads_df is not None and not ads_df.empty:
-            mp_ad_spend = round(ads_df.loc[ads_df["Marketplace"] == mp, "Ad_Spend"].sum())
+        mp_ad_spend = round(ads_df.loc[ads_df["Marketplace"] == mp, "Ad_Spend"].sum()) if (ads_df is not None and not ads_df.empty) else 0
 
         neg_settle_sum = round(abs(sub.loc[sub["Actual_Settlement"] < 0, "Actual_Settlement"].sum()))
         pos_cir_rows = cret_rows[cret_rows["Actual_Settlement"] > 0]
@@ -772,15 +672,10 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
         succ_rows = sub[sub["Status_Bucket"].isin(["Delivered (Success)", "In-Transit / Active"])]
         del_rows = sub[sub["Status_Bucket"] == "Delivered (Success)"]
 
-        b14_count = len(succ_rows)
         del_only_count = len(del_rows)
-
         b15_actual_pay = round(abs(succ_rows.loc[succ_rows["Actual_Settlement"] != 0, "Actual_Settlement"].sum()))
-        zero_act_rows = succ_rows[succ_rows["Actual_Settlement"] == 0]
-        c15_exp_pay = round(abs(zero_act_rows["Expected_Settlement"].sum()))
-
+        c15_exp_pay = round(abs(succ_rows.loc[succ_rows["Actual_Settlement"] == 0, "Expected_Settlement"].sum()))
         b16_cogs = round(abs(succ_rows["Effective_COGS"].sum()))
-        zero_cogs_cnt = int((succ_rows["Effective_COGS"] == 0).sum())
         del_only_cogs = round(del_rows["Effective_COGS"].sum())
 
         ws["A1"] = tab_title
@@ -832,8 +727,7 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
             (2, "Total Order", tot_order, None, None, "#,##0", None),
             (3, "Cancelled", cancelled, None, None, "#,##0", None),
             (4, "RTO", rto, None, None, "#,##0", None),
-            (5, "SPF Claim Amount (Info - Added in CN I2)", pf_sum, None, None, "#,##0",
-             f"{pf_cnt} order(s) me SPF Claim mila hai (CN I2 me add hai, aur inka Product Cost DN F5 me deduct hua hai)."),
+            (5, "SPF Claim Amount (Added in CN I2)", pf_sum, None, None, "#,##0", None),
             (6, "Loss Initiated", loss_cnt, None, None, "#,##0", None),
             (8, "C. Return", c_return, None, None, "#,##0", None),
             (9, "RTO Charge", rto_charge, None, None, "#,##0", None),
@@ -842,8 +736,7 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
             (12, "Return %", "=IFERROR((B4+B8)/(B2-B3), 0)", None, None, "0%", None),
             (14, "Success order", "=B2-B3-B4-B6-B8", del_only_count, None, "#,##0", None),
             (15, "Success order payout", b15_actual_pay, c15_exp_pay, None, "#,##0", None),
-            (16, "Success Order product cost", b16_cogs, del_only_cogs, None, "#,##0",
-             f"B16 = ₹{b16_cogs:,} COGS ({zero_cogs_cnt} orders me Cost 0 hai)."),
+            (16, "Success Order product cost", b16_cogs, del_only_cogs, None, "#,##0", None),
             (17, "Per order return charge on success order", "=IFERROR(ROUND((B10+C10)/B14, 0), 0)", None, None, "#,##0", None),
             (19, "Gross Profit", "=ROUND(B15+C15-B16, 0)", None, None, "#,##0", None),
             (20, "Less Return Charge", "=ROUND(ABS(B10+C10), 0)", None, FILL_PEACH, "#,##0", None),
@@ -873,8 +766,6 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
                 c_c.number_format = "#,##0"
                 c_c.alignment = Alignment(horizontal="right", vertical="center")
                 c_c.border = BORDER_CELL
-            if note_txt:
-                c_b.comment = Comment(note_txt, "Payment Reco")
 
         auto_fit_columns(ws, skip_cols={"D", "G"}, max_width=45, min_width=12, header_row=1)
         ws.column_dimensions["D"].width = 2.5
@@ -885,8 +776,6 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate):
     ws_ad.views.sheetView[0].showGridLines = True
     ws_ad["A1"] = "PRODUCT-WISE AD SPEND, ORGANIC vs AD ORDERS & ACTION REPORT"
     ws_ad["A1"].font = FONT_SHEET_TITLE
-    ws_ad["A2"] = "Kaunsa product ads ke sath winner hai, kisko ads se nikalna hai, aur kis organic winner par ads start karna hai"
-    ws_ad["A2"].font = FONT_NOTE_HINT
 
     ad_headers = [
         "Ad Action Recommendation", "Marketplace", "Parent Style", "SKU Code", "Product Name",
@@ -1008,7 +897,8 @@ if uploaded_files:
     for f_obj in uploaded_files:
         for tbl_name, raw_tbl in read_raw_tables(f_obj):
             ftype = classify_table(raw_tbl, tbl_name)
-            detected_log.append(f"{tbl_name} → **{ftype}** ({len(raw_tbl):,} rows)")
+            if ftype != "AUX_PAYMENT_SHEET":
+                detected_log.append(f"{tbl_name} → **{ftype}** ({len(raw_tbl):,} rows)")
             if ftype in ["NFR_RECO", "SNAPDEAL_RECO", "ORDER_INFO"]:
                 legacy_norms.append(detect_and_normalize_legacy(raw_tbl, ftype))
             elif ftype == "DIRECT_ORDER":
