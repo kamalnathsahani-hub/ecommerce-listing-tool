@@ -301,7 +301,7 @@ Template Columns:
     }
 
     last_err = ""
-    for model_name in ("gemini-3.8-flash", "gemini-2.5-flash"):
+    for model_name in ("gemini-3.8-flash", "gemini-3.8-flash"):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         res = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, 60))
         if res.ok:
