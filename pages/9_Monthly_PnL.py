@@ -37,12 +37,27 @@ if ledger_file and order_files:
         m[2].metric("Payment Received", f"₹{L.loc[L.Category=='Payment (Bank)','Amount'].sum():,.0f}")
         m[3].metric("Payment Pending", f"₹{-L['Amount'].sum():,.0f}")
 
+        # ---- SKU quick view
+        sku = P["sku"]
+        cols = {"sku": "SKU", "lines": "Order lines", "ret_pct": "Return %", "rev": "Net revenue",
+                "net_profit": "Net profit", "margin": "Margin %"}
+        fmt = {"Return %": "{:.0%}", "Margin %": "{:.0%}", "Net revenue": "{:,.0f}", "Net profit": "{:,.0f}"}
+        t1, t2, t3 = st.tabs(["🏆 Top 20 by Profit", "📦 Top 20 by Orders", "⚠️ Highest Return"])
+        with t1:
+            st.dataframe(sku.sort_values("net_profit", ascending=False).head(20)[list(cols)].rename(columns=cols)
+                         .style.format(fmt), use_container_width=True)
+        with t2:
+            st.dataframe(sku.head(20)[list(cols)].rename(columns=cols).style.format(fmt), use_container_width=True)
+        with t3:
+            st.dataframe(sku[sku["lines"] >= 10].sort_values("ret_pct", ascending=False).head(20)[list(cols)]
+                         .rename(columns=cols).style.format(fmt), use_container_width=True)
+
         with st.spinner("Workbook ban raha hai..."):
             data = build_workbook(ledger, orders)
         st.download_button("⬇️ Download Monthly P&L Workbook", data,
                            file_name="Monthly_PnL.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        st.caption("Excel me kholte hi formulas calculate ho jayenge. 'Other operating expenses' ki yellow row me apne kharche bharo.")
+        st.caption("Workbook me sheets: Monthly_PnL, Action_Plan, Order_Summary, Order_Settlement, SKU_Analysis, Pending_Payments. Excel me kholte hi formulas calculate ho jayenge. 'Other operating expenses' ki yellow row me apne kharche bharo.")
     except Exception as e:
         st.error(f"Error: {e}")
 else:
