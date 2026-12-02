@@ -88,8 +88,9 @@ def prepare(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: date | No
     O["Order Date"] = pd.to_datetime(O["Order Date"], format="%B %d, %Y %I:%M:%S %p", errors="coerce")
     if O["Order Date"].isna().mean() > 0.5:
         O["Order Date"] = pd.to_datetime(orders_raw["Order Date"], errors="coerce")
+    O["Order Date"] = O["Order Date"].dt.normalize()          # time hata diya - sirf date
     for c in ["Delivery Date", "Return Date"]:
-        O[c] = pd.to_datetime(O[c], format="%B %d, %Y %I:%M:%S %p", errors="coerce")
+        O[c] = pd.to_datetime(O[c], format="%B %d, %Y %I:%M:%S %p", errors="coerce").dt.normalize()
     O["Order Month"] = O["Order Date"].dt.strftime("%Y-%m")
     O["Invoice Number"] = _clean_id(O["Invoice Number"])
     O["Channel Order Id"] = _clean_id(O["Channel Order Id"])
@@ -160,7 +161,10 @@ def prepare(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: date | No
     OI["LineCost"] = OI["Qty"] * OI["Cost Used"]
     inv_o = OI.groupby("Invoice Number").agg(
         order_month=("Order Month", "first"), status=("Status Group", "first"),
-        tot=("Total", "sum"), gst=("GST Amt", "sum"), cost=("LineCost", "sum"))
+        tot=("Total", "sum"), gst=("GST Amt", "sum"), cost=("LineCost", "sum"),
+        order_date=("Order Date", "min"), order_id=("Channel Order Id", "first"),
+        sku=("Product Sku Code", lambda x: ", ".join(pd.unique(x.dropna().astype(str)))),
+        units=("Qty", "sum"), ostatus=("Order Status", "first"))
     inv_o["gst_ratio"] = np.where(inv_o["tot"] > 0, inv_o["gst"] / inv_o["tot"], 0.0)
 
     L["GST Ratio"] = np.where(L["Category"].isin(["Sales Invoice", "Return / Credit Note"]),
@@ -182,10 +186,72 @@ def prepare(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: date | No
         s = linked[linked["Settlement"] == k].groupby("Invoice No")["Receivable"].sum()
         inv[k] = inv["Invoice No"].map(s).fillna(0)
     inv["Invoice Cost"] = inv["Invoice No"].map(inv_o["cost"]).fillna(0)
-    inv = inv.sort_values(["Invoice Month", "Invoice No"]).reset_index(drop=True)
+    inv["Order Date"] = inv["Invoice No"].map(inv_o["order_date"])
+    inv["Order Id"] = inv["Invoice No"].map(inv_o["order_id"])
+    inv["SKU"] = inv["Invoice No"].map(inv_o["sku"])
+    inv["Units"] = inv["Invoice No"].map(inv_o["units"]).fillna(0)
+    inv["Order Status"] = inv["Invoice No"].map(inv_o["ostatus"])
+    inv["Invoice Date"] = inv["Invoice No"].map(g4.set_index("REFERENCE")["DocDate"])
+    pend = L[(L["Settlement"] == "Pending") & (L["Invoice No"] != "")].groupby("Invoice No")["DueDate"].min()
+    inv["Next Due"] = inv["Invoice No"].map(pend)
+    inv["GST Ratio"] = inv["Invoice No"].map(inv_o["gst_ratio"]).fillna(0)
+    inv = inv.sort_values(["Order Date", "Invoice No"]).reset_index(drop=True)
 
     months = sorted(set(L["Doc Month"].dropna()) | set(O["Order Month"].dropna()))
-    return dict(O=O, L=L, inv=inv, months=months, as_of=as_of)
+    P = dict(O=O, L=L, inv=inv, months=months, as_of=as_of)
+    P.update(_rank_tables(P))
+    return P
+
+
+def _rank_tables(P, min_lines=10):
+    """SKU table (same maths as the Excel formulas) + ranked row positions used by Action_Plan."""
+    O, L, inv = P["O"], P["L"], P["inv"]
+    ii = inv.set_index("Invoice No")
+    ratio = (-ii["Return Credit"] / ii["Invoice Amount"].replace(0, np.nan)).clip(0, 1).fillna(0)
+    ratio = ratio[~ratio.index.duplicated()]
+    d = O.copy()
+    d["inl"] = d["Invoice Number"].isin(ii.index)
+    d["rr"] = d["Invoice Number"].map(ratio).fillna(0.0).where(d["inl"], 0.0)
+    d["billed"] = d["Total"].where(d["inl"], 0.0)
+    d["retv"] = d["billed"] * d["rr"]
+    d["netsales"] = d["billed"] - d["retv"]
+    d["rev"] = ((d["Total"] - d["GST Amt"]) * (1 - d["rr"])).where(d["inl"], 0.0)
+    d["cogs"] = (d["Qty"] * d["Cost Used"] * (1 - d["rr"])).where(d["inl"], 0.0)
+    d["gp"] = d["rev"] - d["cogs"]
+    d["retv_can"] = d["retv"].where(d["Status Group"] == "Cancelled", 0.0)
+    pool = lambda cats: L.loc[L["Category"].isin(cats), "Receivable"].sum()
+    p_mkt = pool(["Charge - Marketing (TOT)", "Charge - Other"])
+    p_rvp = pool(["Charge - RVP Slab"])
+    p_can = pool(["Charge - Order Cancel"])
+    g = d.groupby("Product Sku Code")
+    t = pd.DataFrame({
+        "category": g["Category Name"].first() if "Category Name" in d.columns else "",
+        "lines": g.size(), "units": g["Qty"].sum(),
+        "billed": g["billed"].sum(), "retv": g["retv"].sum(), "rev": g["rev"].sum(),
+        "cogs": g["cogs"].sum(), "gp": g["gp"].sum(), "retv_can": g["retv_can"].sum(),
+        "price": g["Total"].sum()})
+    div = lambda a, b: a / b if b else 0.0
+    t["charges"] = (p_mkt * t["billed"] / t["billed"].sum() if t["billed"].sum() else 0) \
+        + (p_rvp * t["retv"] / t["retv"].sum() if t["retv"].sum() else 0) \
+        + (p_can * t["retv_can"] / t["retv_can"].sum() if t["retv_can"].sum() else 0)
+    t["net_profit"] = t["gp"] + t["charges"]
+    t["margin"] = np.where(t["rev"] != 0, t["net_profit"] / t["rev"], 0)
+    t["ret_pct"] = np.where(t["billed"] != 0, t["retv"] / t["billed"], 0)
+    t = t.reset_index().rename(columns={"Product Sku Code": "sku"})
+    t["category"] = t["category"].fillna("")
+    t = t.sort_values(["lines", "sku"], ascending=[False, True]).reset_index(drop=True)
+    ok = t["lines"] >= min_lines
+    pos = lambda idx: [int(i) for i in idx]
+    P2 = dict(sku=t)
+    P2["loss_idx"] = pos(t[ok].sort_values("net_profit").head(20).index)   # loss ya sabse kam profit
+    P2["highret_idx"] = pos(t[ok].sort_values("ret_pct", ascending=False).head(20).index)
+    P2["top_orders_idx"] = pos(t.head(20).index)
+    P2["top_profit_idx"] = pos(t.sort_values("net_profit", ascending=False).head(20).index)
+    # oldest pending invoices (position in inv == row in Order_Settlement)
+    age = (pd.Timestamp(P["as_of"]) - inv["Invoice Date"]).dt.days
+    pend = inv[(inv["Pending"] > 0.5) & (age >= 8)].sort_values("Pending", ascending=False).head(25)
+    P2["oldest_pending"] = pos(pend.index)
+    return P2
 
 
 # --------------------------------------------------------------------------------------
@@ -276,12 +342,17 @@ def build_workbook(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: da
                 ("Order Status Group", 14), ("Invoice Amount (G4)", 14), ("Return Credit (IC)", 14),
                 ("GST Held/(Released) net (KG)", 15), ("Net Receivable (=J+K+L)", 15), ("Received (Cleared)", 14),
                 ("Pending (Open)", 14), ("In Process (clearing after as-of)", 15), ("Check (F+G+H-I)", 11),
-                ("Invoice Cost (COGS)", 14)]
+                ("Invoice Cost (COGS)", 14),
+                ("Order Date", 12), ("Channel Order Id", 16), ("SKU", 22), ("Units", 7), ("Order Status", 20),
+                ("Invoice Date", 12), ("Next Due Date (open items)", 14), ("GST Ratio", 9)]
     di = pd.DataFrame({
         "a": inv["Invoice No"], "b": inv["Ledger DocNo"], "c": inv["Order Month"], "d": inv["Invoice Month"],
         "e": inv["Status Group"], "f": inv["Invoice Amount"], "g": inv["Return Credit"], "h": inv["GST Net"],
-        "i": None, "j": inv["Cleared"], "k": inv["Pending"], "l": inv["In Process"], "m": None, "n": inv["Invoice Cost"]})
-    _write_df(wi, di, inv_cols, {6: NUM2, 7: NUM2, 8: NUM2, 9: NUM2, 10: NUM2, 11: NUM2, 12: NUM2, 13: NUM2, 14: NUM2},
+        "i": None, "j": inv["Cleared"], "k": inv["Pending"], "l": inv["In Process"], "m": None, "n": inv["Invoice Cost"],
+        "o": inv["Order Date"], "p": inv["Order Id"], "q": inv["SKU"], "r": inv["Units"], "s": inv["Order Status"],
+        "t": inv["Invoice Date"], "u": inv["Next Due"], "v": inv["GST Ratio"]})
+    _write_df(wi, di, inv_cols, {6: NUM2, 7: NUM2, 8: NUM2, 9: NUM2, 10: NUM2, 11: NUM2, 12: NUM2, 13: NUM2, 14: NUM2,
+                                 15: DATEF, 20: DATEF, 21: DATEF, 22: "0.0000"},
               [w for _, w in inv_cols])
     for r in range(2, nI + 2):
         wi[f"I{r}"] = f"=J{r}+K{r}+L{r}"
@@ -297,17 +368,33 @@ def build_workbook(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: da
                 ("SKU", 18), ("Category", 14), ("Qty", 6), ("Total (incl GST)", 12), ("GST Amt", 10),
                 ("Order Status", 22), ("Status Group", 12), ("Cost / Unit Used", 11), ("Cost Source", 20),
                 ("Line Cost (=Qty x Cost)", 13), ("Order Type", 9), ("Shipping Co", 13), ("Delivery Date", 14),
-                ("Return Date", 14), ("Invoice in Ledger?", 11)]
+                ("Return Date", 14), ("Invoice in Ledger?", 11),
+                ("Inv Row (match)", 9), ("Return Ratio (invoice)", 10), ("Gross Billed", 12), ("Returned Value", 12),
+                ("Net Sales incl GST", 12), ("Net Revenue ex-GST", 12), ("Net COGS", 12), ("Gross Profit", 12)]
     do = pd.DataFrame({
         "a": O["Order Date"], "b": O["Order Month"], "c": O["Channel Order Id"], "d": O["Invoice Number"],
         "e": O["Product Sku Code"], "f": O.get("Category Name"), "g": O["Qty"], "h": O["Total"], "i": O["GST Amt"],
         "j": O["Order Status"], "k": O["Status Group"], "l": O["Cost Used"], "m": O["Cost Source"], "n": None,
         "o": O.get("Order Type"), "p": O.get("Shipping Company"), "q": O["Delivery Date"], "r": O["Return Date"],
-        "s": np.where(O["Invoice Number"].isin(inv_set), "Yes", "No")})
-    _write_df(wo, do, ord_cols, {1: "dd-mmm-yyyy hh:mm", 8: NUM2, 9: NUM2, 12: NUM2, 14: NUM2, 17: DATEF, 18: DATEF},
+        "s": np.where(O["Invoice Number"].isin(inv_set), "Yes", "No"),
+        "t": None, "u": None, "v": None, "w": None, "x": None, "y": None, "z": None, "aa": None})
+    _write_df(wo, do, ord_cols, {1: DATEF, 8: NUM2, 9: NUM2, 12: NUM2, 14: NUM2, 17: DATEF, 18: DATEF,
+                                 21: "0.0000", 22: NUM2, 23: NUM2, 24: NUM2, 25: NUM2, 26: NUM2, 27: NUM2},
               [w for _, w in ord_cols])
     for r in range(2, nO + 2):
-        wo[f"N{r}"] = f"=G{r}*L{r}"; wo[f"N{r}"].font = _f(); wo[f"N{r}"].number_format = NUM2
+        wo[f"N{r}"] = f"=G{r}*L{r}"
+        wo[f"T{r}"] = f"=IFERROR(MATCH(D{r},Data_Invoices!$A$2:$A${ie},0),0)"
+        wo[f"U{r}"] = (f"=IF(T{r}=0,0,MAX(0,MIN(1,IFERROR(-INDEX(Data_Invoices!$G$2:$G${ie},T{r})"
+                       f"/INDEX(Data_Invoices!$F$2:$F${ie},T{r}),0))))")
+        wo[f"V{r}"] = f"=IF(T{r}=0,0,H{r})"
+        wo[f"W{r}"] = f"=V{r}*U{r}"
+        wo[f"X{r}"] = f"=V{r}-W{r}"
+        wo[f"Y{r}"] = f"=IF(T{r}=0,0,(H{r}-I{r})*(1-U{r}))"
+        wo[f"Z{r}"] = f"=IF(T{r}=0,0,N{r}*(1-U{r}))"
+        wo[f"AA{r}"] = f"=Y{r}-Z{r}"
+        for col in ["N", "T", "U", "V", "W", "X", "Y", "Z", "AA"]:
+            wo[f"{col}{r}"].font = _f()
+            wo[f"{col}{r}"].number_format = "0" if col == "T" else ("0.0000" if col == "U" else NUM2)
 
     # range helpers
     LR = lambda col: f"Data_Ledger!${col}$2:${col}${nL + 1}"
@@ -609,6 +696,340 @@ def build_workbook(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: da
         wp.cell(row=rb + 1 + k, column=1, value=lab).font = _f()
         x = wp.cell(row=rb + 1 + k, column=2, value=fx); x.number_format = NUM; x.font = _f()
 
+    # =============================================================== helper refs
+    OSR = lambda col: f"Order_Settlement!${col}$6:${col}${nI + 5}"
+    SKR = lambda col: f"SKU_Analysis!${col}$6:${col}${nS + 5}"
+    ASOF = "Pending_Payments!$C$1"
+    skus = P["sku"]            # pandas sku table (sorted by order lines desc)
+    nS = len(skus)
+    pool_mkt = (f'SUMIFS({LR("J")},{LR("C")},"Charge - Marketing (TOT)")+SUMIFS({LR("J")},{LR("C")},"Charge - Other")')
+    pool_rvp = f'SUMIFS({LR("J")},{LR("C")},"Charge - RVP Slab")'
+    pool_can = f'SUMIFS({LR("J")},{LR("C")},"Charge - Order Cancel")'
+
+    # =============================================================== Order_Settlement
+    wz = wb.create_sheet("Order_Settlement")
+    wz.sheet_view.showGridLines = False
+    wz["A1"] = "ORDER-WISE SETTLEMENT - har invoice/order me kya kata aur final kya mila"
+    wz["A1"].font = _f(True, size=14)
+    wz["A2"] = "AJIO charge pools (ledger):"; wz["A2"].font = _f(True)
+    wz["B2"] = "Mkt/TOT + other"; wz["C2"] = "=" + pool_mkt
+    wz["D2"] = "RVP slab"; wz["E2"] = "=" + pool_rvp
+    wz["F2"] = "Order cancel"; wz["G2"] = "=" + pool_can
+    wz["A3"] = "Allocation base (denominator):"; wz["A3"].font = _f(True)
+    wz["B3"] = "Total invoice amt"; wz["C3"] = f"=SUM(H6:H{nI + 5})"
+    wz["D3"] = "Total return value"; wz["E3"] = f"=-SUM(I6:I{nI + 5})"
+    wz["F3"] = "Return value (Cancelled grp)"; wz["G3"] = f'=-SUMIFS(I6:I{nI + 5},Z6:Z{nI + 5},"Cancelled")'
+    for a in ["C2", "E2", "G2", "C3", "E3", "G3"]:
+        wz[a].number_format = NUM; wz[a].font = _f(True)
+    for a in ["B2", "D2", "F2", "B3", "D3", "F3"]:
+        wz[a].font = _f(italic=True, color="595959", size=9)
+    wz["I2"] = ("Note: ZK charges AJIO order-wise nahi deta. L/M/N columns = pool ko invoice value / return value ke hisaab se "
+                "baant kar ESTIMATE (total ledger se tally karta hai).")
+    wz["I2"].font = _f(italic=True, color="C00000", size=9)
+    oh = [("Order Date", 12), ("Invoice No", 12), ("Channel Order Id", 16), ("SKU", 22), ("Units", 7),
+          ("Order Status", 20), ("Invoice Date", 12), ("Invoice Amount (AJIO ne diya)", 14),
+          ("Return / Cancel credit (kata)", 14), ("GST retention net (hold - release)", 14),
+          ("Net after returns & GST hold", 14), ("Est. Marketing/TOT charge", 13), ("Est. RVP slab charge", 13),
+          ("Est. Cancel charge", 13), ("FINAL NET (sab deduction ke baad)", 15), ("Received so far (cleared)", 14),
+          ("Pending (open)", 13), ("In process (clearing after as-on)", 14), ("Settlement Status", 24),
+          ("Days since invoice (pending)", 11), ("Next due date", 12), ("Days overdue", 9),
+          ("Net revenue ex-GST", 13), ("COGS (net units)", 12), ("Est. NET PROFIT", 13), ("Status Group", 11)]
+    _hdr(wz, 5, 1, [h for h, _ in oh], [w for _, w in oh])
+    wz.row_dimensions[5].height = 58
+    for i in range(nI):
+        r = 6 + i; d = 2 + i
+        F = {
+            "A": f'=IF(Data_Invoices!O{d}="","",Data_Invoices!O{d})',
+            "B": f"=Data_Invoices!A{d}", "C": f"=Data_Invoices!P{d}", "D": f"=Data_Invoices!Q{d}",
+            "E": f"=Data_Invoices!R{d}", "F": f"=Data_Invoices!S{d}",
+            "G": f'=IF(Data_Invoices!T{d}="","",Data_Invoices!T{d})',
+            "H": f"=Data_Invoices!F{d}", "I": f"=Data_Invoices!G{d}", "J": f"=Data_Invoices!H{d}",
+            "K": f"=H{r}+I{r}+J{r}",
+            "L": f"=IFERROR($C$2*H{r}/$C$3,0)",
+            "M": f"=IFERROR($E$2*(-I{r})/$E$3,0)",
+            "N": f'=IFERROR($G$2*IF(Z{r}="Cancelled",-I{r},0)/$G$3,0)',
+            "O": f"=K{r}+L{r}+M{r}+N{r}",
+            "P": f"=Data_Invoices!J{d}", "Q": f"=Data_Invoices!K{d}", "R": f"=Data_Invoices!L{d}",
+            "S": (f'=IF(Q{r}>0.5,"Payment Pending",IF(Q{r}<-0.5,"Return deduction pending",'
+                  f'IF(ABS(R{r})>0.5,"Settlement in process",IF(H{r}+I{r}<0.5,"Returned / Nil","Paid / Settled"))))'),
+            "T": f'=IF(AND(Q{r}>0.5,G{r}<>""),{ASOF}-G{r},"")',
+            "U": f'=IF(Data_Invoices!U{d}="","",Data_Invoices!U{d})',
+            "V": f'=IF(AND(Q{r}>0.5,U{r}<>""),MAX(0,{ASOF}-U{r}),"")',
+            "W": f"=(H{r}+I{r})*(1-Data_Invoices!V{d})",
+            "X": f"=IFERROR(Data_Invoices!N{d}*(H{r}+I{r})/H{r},0)",
+            "Y": f"=W{r}-X{r}+L{r}+M{r}+N{r}",
+            "Z": f"=Data_Invoices!E{d}",
+        }
+        for col, fx in F.items():
+            c_ = wz[f"{col}{r}"]; c_.value = fx; c_.font = _f(col in "O")
+            if col in "AGU": c_.number_format = DATEF
+            elif col in "HIJKLMNOPQRWXY": c_.number_format = NUM2
+            elif col in "TV": c_.number_format = "0"
+    wz.freeze_panes = "E6"
+    wz.auto_filter.ref = f"A5:Z{nI + 5}"
+    tr = nI + 6
+    wz.cell(row=tr, column=1, value="TOTAL").font = _f(True)
+    for col in "EHIJKLMNOPQRWXY":
+        c_ = wz[f"{col}{tr}"]; c_.value = f"=SUM({col}6:{col}{nI + 5})"; c_.font = _f(True); c_.fill = TOT_FILL
+        c_.number_format = NUM
+    wz.cell(row=tr + 1, column=1, value="Check: Est. net profit vs Monthly_PnL (other expenses ke bina)").font = _f(italic=True, color="C00000")
+    wz[f"Y{tr + 1}"] = f"=ROUND(Y{tr}-(Monthly_PnL!{cl(tot_c)}{R['gp']}+Monthly_PnL!{cl(tot_c)}{R['chT']}),0)"
+    wz[f"Y{tr + 1}"].font = _f(True, "C00000")
+
+    # =============================================================== SKU_Analysis
+    wk = wb.create_sheet("SKU_Analysis")
+    wk.sheet_view.showGridLines = False
+    wk["A1"] = "SKU ANALYSIS - kaun sa SKU kitna order, return aur profit de raha hai"; wk["A1"].font = _f(True, size=14)
+    wk["A2"] = "AJIO charge pools:"; wk["A2"].font = _f(True)
+    wk["B2"] = "Mkt/TOT + other"; wk["C2"] = "=" + pool_mkt
+    wk["D2"] = "RVP slab"; wk["E2"] = "=" + pool_rvp
+    wk["F2"] = "Order cancel"; wk["G2"] = "=" + pool_can
+    wk["A3"] = "Allocation base:"; wk["A3"].font = _f(True)
+    wk["B3"] = "Total gross billed"; wk["C3"] = f"=SUM(I6:I{nS + 5})"
+    wk["D3"] = "Total returned value"; wk["E3"] = f"=SUM(J6:J{nS + 5})"
+    wk["F3"] = "Returned value (Cancelled grp)"; wk["G3"] = f'=SUMIFS({OR("W")},{OR("K")},"Cancelled")'
+    for a in ["C2", "E2", "G2", "C3", "E3", "G3"]:
+        wk[a].number_format = NUM; wk[a].font = _f(True)
+    for a in ["B2", "D2", "F2", "B3", "D3", "F3"]:
+        wk[a].font = _f(italic=True, color="595959", size=9)
+    wk["I2"] = "Charges SKU me estimate se baante gaye hain (TOT = billed value, RVP/Cancel = returned value ke hisaab se)."
+    wk["I2"].font = _f(italic=True, color="C00000", size=9)
+    kh = [("SKU", 22), ("Category", 16), ("Order lines (#)", 9), ("Units", 7), ("Delivered (#)", 9), ("Returned (#)", 9),
+          ("Cancelled / RTO (#)", 10), ("In process (#)", 9), ("Gross billed", 13), ("Returned value", 13),
+          ("Net sales incl GST", 13), ("Net revenue ex-GST", 13), ("COGS", 12), ("Gross profit", 12),
+          ("Est. AJIO charges", 12), ("NET PROFIT", 13), ("Net margin %", 9), ("Return % (value)", 9),
+          ("Avg price / unit", 10), ("Rank by orders", 8), ("Rank by profit", 8), ("Verdict", 14)]
+    _hdr(wk, 5, 1, [h for h, _ in kh], [w for _, w in kh])
+    wk.row_dimensions[5].height = 45
+    e5 = nS + 5
+    for i, row in enumerate(skus.itertuples(index=False)):
+        r = 6 + i
+        sk = wk[f"A{r}"]; sk.value = row.sku; sk.font = _f(True)
+        wk[f"B{r}"] = row.category
+        F = {
+            "C": f'=COUNTIFS({OR("E")},$A{r})', "D": f'=SUMIFS({OR("G")},{OR("E")},$A{r})',
+            "E": f'=COUNTIFS({OR("E")},$A{r},{OR("K")},"Delivered")',
+            "F": f'=COUNTIFS({OR("E")},$A{r},{OR("K")},"Returned")',
+            "G": f'=COUNTIFS({OR("E")},$A{r},{OR("K")},"Cancelled")',
+            "H": f'=COUNTIFS({OR("E")},$A{r},{OR("K")},"In Process")',
+            "I": f'=SUMIFS({OR("V")},{OR("E")},$A{r})', "J": f'=SUMIFS({OR("W")},{OR("E")},$A{r})',
+            "K": f'=SUMIFS({OR("X")},{OR("E")},$A{r})', "L": f'=SUMIFS({OR("Y")},{OR("E")},$A{r})',
+            "M": f'=SUMIFS({OR("Z")},{OR("E")},$A{r})', "N": f"=L{r}-M{r}",
+            "O": (f'=IFERROR($C$2*I{r}/$C$3,0)+IFERROR($E$2*J{r}/$E$3,0)'
+                  f'+IFERROR($G$2*SUMIFS({OR("W")},{OR("E")},$A{r},{OR("K")},"Cancelled")/$G$3,0)'),
+            "P": f"=N{r}+O{r}", "Q": f"=IFERROR(P{r}/L{r},0)", "R": f"=IFERROR(J{r}/I{r},0)",
+            "S": f'=IFERROR(SUMIFS({OR("H")},{OR("E")},$A{r})/D{r},0)',
+            "T": f"=RANK(C{r},$C$6:$C${e5})", "U": f"=RANK(P{r},$P$6:$P${e5})",
+            "V": (f'=IF(C{r}<Action_Plan!$C$4,"Low data",IF(P{r}<0,"LOSS",IF(R{r}>=Action_Plan!$C$5,"HIGH RETURN",'
+                  f'IF(AND(R{r}<=Action_Plan!$C$6,Q{r}>=Action_Plan!$C$7),"SCALE","MONITOR"))))'),
+        }
+        for col, fx in F.items():
+            c_ = wk[f"{col}{r}"]; c_.value = fx; c_.font = _f(col == "P")
+            c_.number_format = PCT if col in "QR" else ("0" if col in "TU" else NUM)
+        wk[f"B{r}"].font = _f()
+    wk.freeze_panes = "B6"
+    wk.auto_filter.ref = f"A5:V{e5}"
+    tr = e5 + 1
+    wk.cell(row=tr, column=1, value="TOTAL").font = _f(True)
+    for col in "CDEFGHIJKLMNOP":
+        c_ = wk[f"{col}{tr}"]; c_.value = f"=SUM({col}6:{col}{e5})"; c_.font = _f(True); c_.fill = TOT_FILL; c_.number_format = NUM
+    wk.cell(row=tr + 1, column=1, value="Check: net profit vs Monthly_PnL (should be ~0)").font = _f(italic=True, color="C00000")
+    wk[f"P{tr + 1}"] = f"=ROUND(P{tr}-(Monthly_PnL!{cl(tot_c)}{R['gp']}+Monthly_PnL!{cl(tot_c)}{R['chT']}),0)"
+    wk[f"P{tr + 1}"].font = _f(True, "C00000")
+
+    # =============================================================== Action_Plan
+    wa = wb.create_sheet("Action_Plan")
+    wa.sheet_view.showGridLines = False
+    for col, w in zip("ABCDEFGHIJ", [6, 22, 22, 62, 68, 16, 14, 14, 14, 14]):
+        wa.column_dimensions[col].width = w
+    wa["A1"] = "ACTION PLAN - abhi kya karna hai (live numbers)"; wa["A1"].font = _f(True, size=14)
+    wa["A2"] = "Saare numbers workbook ke data se formula se aate hain. Yellow settings badlo to verdict / alerts badal jayenge."
+    wa["A2"].font = _f(italic=True, color="595959")
+    sets = [(4, "Minimum order lines (SKU judge karne ke liye)", 10, "0"),
+            (5, "HIGH RETURN threshold (value %)", 0.5, "0%"),
+            (6, "SCALE: maximum return %", 0.4, "0%"),
+            (7, "SCALE: minimum net margin %", 0.15, "0%"),
+            (8, "Purana pending alert (days since invoice)", 30, "0")]
+    wa["A3"] = "SETTINGS"; wa["A3"].font = _f(True)
+    for rr_, lab, val, fm in sets:
+        wa.cell(row=rr_, column=1, value=lab).font = _f()
+        c_ = wa.cell(row=rr_, column=3, value=val); c_.fill = INP_FILL; c_.font = _f(True, "0000FF"); c_.number_format = fm
+    wa["A9"] = "As-on date"; wa["A9"].font = _f()
+    wa["C9"] = f"={ASOF}"; wa["C9"].number_format = DATEF; wa["C9"].font = _f(True)
+
+    def sec(row, title):
+        for c_ in range(1, 11):
+            wa.cell(row=row, column=c_).fill = SEC_FILL
+        wa.cell(row=row, column=1, value=title).font = _f(True, size=12)
+
+    def wrap(cell):
+        cell.alignment = Alignment(wrap_text=True, vertical="top")
+
+    # ---------- 1. checklist
+    sec(11, "1.  IMMEDIATE ACTION CHECKLIST (priority wise)")
+    _hdr(wa, 12, 1, ["#", "Priority", "Area", "Kya mila (live)", "Kya karna hai", "₹ at stake"])
+    PT = f"Monthly_PnL!${cl(tot_c)}$"
+    ov_cell = f"Pending_Payments!$B${ra + 1}"
+    blk_cell = f"Pending_Payments!$B${rb + 3}"
+    inproc_cell = f"Pending_Payments!$C${rT}"
+    T = lambda x, f="#,##0": f'TEXT({x},"{f}")'
+    rts_val = f'SUMIFS({OR("H")},{OR("J")},"Ready to ship")'
+    gst_net = (f'(SUMIFS({LR("J")},{LR("C")},"GST Held by AJIO")'
+               f'+SUMIFS({LR("J")},{LR("C")},"GST Released by AJIO"))')
+    tot_chg = f'SUMIFS({LR("J")},{LR("C")},"Charge - Marketing (TOT)")'
+    can_chg = f'SUMIFS({LR("J")},{LR("C")},"Charge - Order Cancel")'
+    items = [
+        ("HIGH", "Dispatch pending (RTS)",
+         f'=COUNTIFS({OR("J")},"Ready to ship")&" order lines Ready-to-ship me pade hain (dispatch baaki), value ₹"&{T(rts_val)}&", sabse purana order "&TEXT(_xlfn.MINIFS({OR("A")},{OR("J")},"Ready to ship"),"dd-mmm")',
+         "Aaj hi pack karke dispatch karo. Stock nahi hai to turant cancel karo - late dispatch/cancel par AJIO charge lagata hai. Inventory Updater roz chalao.",
+         f"={rts_val}"),
+        ("HIGH", "Overdue payment",
+         f'="Due date nikal chuka payment ₹"&{T(ov_cell)}&" (ledger as-on date ke hisaab se)"',
+         "AJIO vendor portal / KAM ko invoice-wise mail karo (list Section 2 me hai). Payment advice aur UTR maango.",
+         f"={ov_cell}"),
+        ("HIGH", "Purane pending invoices",
+         f'=COUNTIFS({OSR("S")},"Payment Pending",{OSR("T")},">="&$C$8)&" invoices "&$C$8&"+ din se payment pending hain"',
+         "Section 2 ki oldest-first list AJIO ko bhejo aur escalate karo. Settlement na aaye to invoice-wise dispute raise karo.",
+         f'=SUMIFS({OSR("Q")},{OSR("S")},"Payment Pending",{OSR("T")},">="&$C$8)'),
+        ("HIGH", "Return deductions pending",
+         f'=COUNTIFS({OSR("S")},"Return deduction pending")&" invoices me return/cancel credit abhi adjust hona baaki hai (payment ke baad return aaya)"',
+         "Ye paisa agle payment se katega - cash flow me pehle se minus rakho. Galat/damaged return ho to AJIO se claim lagao.",
+         f'=-SUMIFS({OSR("Q")},{OSR("S")},"Return deduction pending")'),
+        ("HIGH", "Return rate",
+         f'="Sales ka "&{T(PT + str(R["retp"]), "0%")}&" value wapas aa raha hai. Total returns ₹"&{T("-" + PT + str(R["ret"]))}',
+         "Section 4 ke high-return SKUs ka size chart, photo, color, fabric description sahi karo. QC aur packing check karo. Kharab SKU ki listing band karo.",
+         f"=-{PT}{R['ret']}"),
+        ("MED", "GST AJIO ke paas hold",
+         f'="AJIO ne net ₹"&{T("-" + gst_net)}&" GST hold kiya hua hai, payment-blocked ₹"&{T(blk_cell)}',
+         "GSTR-1 / 3B time par file karo, portal me invoices match karao, phir release ke liye AJIO ko request bhejo.",
+         f"=-{gst_net}"),
+        ("MED", "TOT marketing contribution",
+         f'="TOT/marketing charge ₹"&{T("-" + tot_chg)}&" = "&{T("IFERROR(-" + tot_chg + "/" + PT + str(R["gross"]) + ",0)", "0.0%")}&" of gross sales"',
+         "Kaun si scheme/discount opt-in hai check karo. Loss-making SKUs ko scheme se hatao ya price badhao.",
+         f"=-{tot_chg}"),
+        ("MED", "Order cancel charges",
+         f'="Cancel charge ₹"&{T("-" + can_chg)}&" laga hai"',
+         "Stock-out se cancel kam karo: inventory roz sync karo, low-stock SKU ko out-of-stock mark karo, packing time 24 ghante me rakho.",
+         f"=-{can_chg}"),
+        ("HIGH", "Loss-making SKUs",
+         f'=IF(COUNTIF({SKR("V")},"LOSS")=0,"Koi SKU (min lines ke saath) loss me nahi - Section 3 me sabse kam profit wale SKUs hain",COUNTIF({SKR("V")},"LOSS")&" SKUs loss me chal rahe hain (charges ke baad)")',
+         "Section 3 ke SKUs: price badhao (Pricing Calculator), cost negotiate karo, return kam karo, ya listing band karo.",
+         f'=-SUMIFS({SKR("P")},{SKR("V")},"LOSS")'),
+        ("MED", "SCALE SKUs",
+         f'=COUNTIF({SKR("V")},"SCALE")&" SKUs SCALE zone me hain (kam return + achha margin)"',
+         "Section 5 / 6 ke SKUs par ads chalao, rating-review improve karo (packing, thank-you card), stock ready rakho.",
+         f'=SUMIFS({SKR("P")},{SKR("V")},"SCALE")'),
+        ("LOW", "Estimated cost",
+         f'=COUNTIF({OR("M")},"Estimated*")&" order lines ka purchase price system me 0 tha (SKU median lagaya)"',
+         "Purchase price inventory/purchase system me bharo taaki profit exact aaye.",
+         f'=SUMIFS({OR("N")},{OR("M")},"Estimated*")'),
+        ("LOW", "Settlement in process",
+         f'="₹"&{T(inproc_cell)}&" ka clearing document as-on date ke baad ka hai (payment run process me)"',
+         "Agle ledger me KP (bank payment) entry check karo aur bank credit se reconcile karo.",
+         f"={inproc_cell}"),
+    ]
+    for k, (pri, area, find, act, amt) in enumerate(items):
+        r = 13 + k
+        wa.cell(row=r, column=1, value=k + 1).font = _f()
+        pc = wa.cell(row=r, column=2, value=pri)
+        pc.font = _f(True, "C00000" if pri == "HIGH" else ("ED7D31" if pri == "MED" else "548235"))
+        wa.cell(row=r, column=3, value=area).font = _f(True)
+        wa.cell(row=r, column=4, value=find).font = _f()
+        wa.cell(row=r, column=5, value=act).font = _f()
+        ac = wa.cell(row=r, column=6, value=amt); ac.font = _f(True); ac.number_format = NUM
+        for c_ in (3, 4, 5): wrap(wa.cell(row=r, column=c_))
+        wa.row_dimensions[r].height = 48
+    r = 13 + len(items) + 1
+
+    # ---------- 2. payment follow-up
+    sec(r, "2.  PAYMENT FOLLOW-UP - pending invoices ka ageing (invoice date se kitne din)"); r += 1
+    _hdr(wa, r, 1, ["", "Bucket", "", "", "", "Pending ₹", "Invoices (#)"]); r += 1
+    b0 = r
+    for lab, lo, hi in [("0 - 7 din", 0, 7), ("8 - 15 din", 8, 15), ("16 - 30 din", 16, 30),
+                        ("31 - 45 din", 31, 45), ("46+ din", 46, None)]:
+        wa.cell(row=r, column=2, value=lab).font = _f()
+        cond = f'{OSR("S")},"Payment Pending",{OSR("T")},">={lo}"' + (f',{OSR("T")},"<={hi}"' if hi is not None else "")
+        c1_ = wa.cell(row=r, column=6, value=f"=SUMIFS({OSR('Q')},{cond})"); c1_.number_format = NUM; c1_.font = _f()
+        c2_ = wa.cell(row=r, column=7, value=f"=COUNTIFS({cond})"); c2_.number_format = NUM; c2_.font = _f()
+        r += 1
+    wa.cell(row=r, column=2, value="TOTAL").font = _f(True)
+    for col in (6, 7):
+        c_ = wa.cell(row=r, column=col, value=f"=SUM({cl(col)}{b0}:{cl(col)}{r - 1})")
+        c_.font = _f(True); c_.fill = TOT_FILL; c_.number_format = NUM
+    r += 2
+    wa.cell(row=r, column=1, value="Top 25 pending invoices (8+ din purane, amount ke hisaab se) - AJIO ko ye list bhejo").font = _f(True)
+    r += 1
+    _hdr(wa, r, 1, ["Rank", "Invoice No", "Order Id", "SKU", "Action", "Pending ₹", "Days since invoice",
+                    "Next due date", "Days overdue", "Order date"]); r += 1
+    old = P["oldest_pending"]
+    for k, i in enumerate(old):
+        s_ = 6 + i
+        vals = [k + 1, f"=Order_Settlement!B{s_}", f"=Order_Settlement!C{s_}", f"=Order_Settlement!D{s_}",
+                f'=IF(Order_Settlement!V{s_}>0,"OVERDUE - AJIO se turant follow-up","Due date ke baad follow-up; advice maango")',
+                f"=Order_Settlement!Q{s_}", f"=Order_Settlement!T{s_}", f"=Order_Settlement!U{s_}",
+                f"=Order_Settlement!V{s_}", f"=Order_Settlement!A{s_}"]
+        for j, v in enumerate(vals, start=1):
+            c_ = wa.cell(row=r, column=j, value=v); c_.font = _f()
+            if j == 6: c_.number_format = NUM2
+            if j in (8, 10): c_.number_format = DATEF
+        r += 1
+    r += 1
+
+    # ---------- SKU lists
+    def sku_list(title, idxs, kind):
+        nonlocal r
+        sec(r, title); r += 1
+        _hdr(wa, r, 1, ["Rank", "SKU", "Category", "Kya mila (live)", "Kya karna hai", "Net profit ₹",
+                        "Order lines", "Return %", "Net margin %", "Verdict"]); r += 1
+        for k, i in enumerate(idxs):
+            s_ = 6 + i
+            if kind == "loss":
+                act = (f'=IF(H{r}>=$C$5,"Return "&TEXT(H{r},"0%")&" bahut high: size chart/photo/QC check, ads band karo",'
+                       f'IF(SKU_Analysis!N{s_}<0,"Selling price cost se kam: price badhao ya listing band karo",'
+                       f'IF(F{r}<0,"Charges ke baad loss: discount/TOT scheme hatao, price review karo",'
+                       f'"Margin patla ("&TEXT(I{r},"0%")&"): price badhao ya cost negotiate karo")))')
+            elif kind == "ret":
+                act = (f'=IF(J{r}="LOSS","Loss + high return: fix hone tak listing/ads pause karo",'
+                       f'"Return "&TEXT(H{r},"0%")&": size chart/photo/fabric/QC theek karo, ads band rakho")')
+            elif kind == "orders":
+                act = (f'=IF(J{r}="LOSS","Pehle loss theek karo (price/cost) - ab ads mat chalao",'
+                       f'IF(H{r}>=$C$5,"Pehle return kam karo (size/photo/quality), phir ads",'
+                       f'"Ads badhao + rating/review improve karo + stock ready rakho"))')
+            else:
+                act = (f'=IF(J{r}="HIGH RETURN","Profit achha par return "&TEXT(H{r},"0%")&" high: pehle size/photo/QC fix karo, phir ads",'
+                       f'"Profit machine: ads budget badhao, price hold karo, 15-20 din ka stock rakho, listing quality maintain karo")')
+            vals = [k + 1, f"=SKU_Analysis!A{s_}", f"=SKU_Analysis!B{s_}",
+                    f'=SKU_Analysis!C{s_}&" order lines, "&SKU_Analysis!D{s_}&" units, avg price ₹"&TEXT(SKU_Analysis!S{s_},"#,##0")',
+                    act, f"=SKU_Analysis!P{s_}", f"=SKU_Analysis!C{s_}", f"=SKU_Analysis!R{s_}",
+                    f"=SKU_Analysis!Q{s_}", f"=SKU_Analysis!V{s_}"]
+            for j, v in enumerate(vals, start=1):
+                c_ = wa.cell(row=r, column=j, value=v); c_.font = _f(j == 2)
+                if j == 6: c_.number_format = NUM
+                if j in (8, 9): c_.number_format = PCT
+                if j in (4, 5): wrap(c_)
+            wa.row_dimensions[r].height = 30
+            r += 1
+        r += 1
+
+    sku_list("3.  LOSS / LOWEST-PROFIT SKUs (bottom 20, min lines ke saath) - pehle inhe theek karo", P["loss_idx"], "loss")
+    sku_list("4.  HIGHEST RETURN SKUs (top 20, kam se kam min lines ke saath) - listing/quality fix", P["highret_idx"], "ret")
+    sku_list("5.  TOP 20 SKUs by ORDERS - ads + rating se aur sale badhao", P["top_orders_idx"], "orders")
+    sku_list("6.  TOP 20 SKUs by NET PROFIT - inhe scale karo", P["top_profit_idx"], "profit")
+
+    sec(r, "7.  ROZ / HAFTE / MAHINE KA ROUTINE"); r += 1
+    routine = [
+        "ROZ: Ready-to-ship orders dispatch (cut-off se pehle) | stock update (Inventory Updater) | naye cancel/return ka reason note karo.",
+        "HAFTE ME: Section 2 ki pending list AJIO ko bhejo | top-20 SKUs ka stock aur ads check | loss SKUs ka price/cost review.",
+        "HAR MAHINE: naya ledger + order CSV upload karke ye workbook banao | GST hold release request | TOT/RVP charges ka audit.",
+        "RATING: delivered orders par packing quality, size insert card, QC photo - low rating wale SKU ki wajah dekho (size/fit/colour).",
+        "ADS: sirf SCALE verdict wale SKUs par; HIGH RETURN / LOSS par ads band; budget profit/order ke hisaab se.",
+        "PRICE: Pricing Calculator me cost + return% + charges jodke selling price nikalo; loss SKU ka price badhao ya hatao.",
+    ]
+    for t in routine:
+        c_ = wa.cell(row=r, column=1, value=t); c_.font = _f()
+        r += 1
+    wa.freeze_panes = "A4"
+
     # =============================================================== Notes
     wn = wb.create_sheet("Notes", 3)
     wn.column_dimensions["A"].width = 140
@@ -630,11 +1051,21 @@ def build_workbook(ledger_raw: pd.DataFrame, orders_raw: pd.DataFrame, as_of: da
         ("6. Opening balance before the first ledger date is assumed 0.", False),
         ("7. Orders without an invoice number (cancelled before shipping / ready-to-ship not yet invoiced) have no ledger impact.", False),
         ("8. Shipping, packaging, salary, ads, income tax are not in the source files - add them in the yellow Other-expenses row.", False),
+        ("", False),
+        ("NEW SHEETS", True),
+        ("Order_Settlement: har invoice ke saamne invoice amount, return credit, GST hold, est. AJIO charges, FINAL NET, received/pending, days pending. AJIO ke ZK charges order-wise nahi aate - unhe invoice value / return value ke hisaab se baanta gaya hai (estimate, total ledger se tally).", False),
+        ("SKU_Analysis: SKU-wise orders, return %, revenue, COGS, charges, net profit, verdict (LOSS / HIGH RETURN / SCALE / MONITOR). Return ratio invoice-level se line par lagaya gaya hai (multi-SKU invoice me approximate).", False),
+        ("Action_Plan: live checklist + payment ageing + top/bottom SKU lists. Lists (kaun si row) build time par rank hoti hain; numbers live formulas hain. Thresholds yellow cells se badlo.", False),
+        ("Data_Orders ka Order Date ab sirf date hai (time hata diya gaya).", False),
     ]
     for k, (t, b) in enumerate(notes, start=1):
         c = wn.cell(row=k, column=1, value=t); c.font = _f(b, size=11 if b else 10)
         c.alignment = Alignment(wrap_text=True, vertical="top")
 
+    order = ["Monthly_PnL", "Action_Plan", "Order_Summary", "Order_Settlement", "SKU_Analysis",
+             "Pending_Payments", "Notes", "Data_Orders", "Data_Invoices", "Data_Ledger"]
+    wb._sheets = [wb[n] for n in order]
+    wb.active = 0
     wb.calculation.fullCalcOnLoad = True
     bio = io.BytesIO()
     wb.save(bio)
