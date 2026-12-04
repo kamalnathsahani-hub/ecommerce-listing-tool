@@ -44,7 +44,6 @@ def _call_gemini_generate(api_key, payload):
             return data
         errors.append(err)
 
-    # Auto-discover active models from user's API key if hardcoded names return 404
     try:
         list_res = requests.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
@@ -66,10 +65,10 @@ def _call_gemini_generate(api_key, payload):
     raise RuntimeError("Gemini API Error across models:\n" + "\n".join(errors))
 
 def extract_template_schema(wb):
-    """Kisi bhi marketplace Excel sheet se asli data sheet, headers aur dropdowns detect karta hai."""
+    """Kisi bhi marketplace Excel sheet (including Amazon Dynamic Vendor Central) se data sheet, headers, start_row aur dropdowns detect karta hai."""
     skip_words = (
         'instruction', 'guideline', 'help', 'index', 'dropdown', 'valid value',
-        'masterdata', 'definition', 'example', 'overview', 'summary', 'seller information', 'change log'
+        'masterdata', 'definition', 'example', 'overview', 'summary', 'seller information', 'change log', 'condition'
     )
 
     target_ws = None
@@ -88,25 +87,62 @@ def extract_template_schema(wb):
             if ws_try.max_column < 6:
                 continue
             score = ws_try.max_column
-            if s_low == 'template' or 'styles' in s_low:
+            if 'template' in s_low or 'styles' in s_low:
                 score += 500
             for r in range(1, min(10, ws_try.max_row + 1)):
                 row_vals = [str(ws_try.cell(r, c).value or '').strip().lower() for c in range(1, min(40, ws_try.max_column + 1))]
-                hits = sum(1 for v in row_vals if any(k in v for k in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'size', 'hsn', 'dropship', 'fulfillment']))
+                hits = sum(1 for v in row_vals if any(k in v for k in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'size', 'hsn', 'vendor code', 'product type']))
                 if hits >= 2:
                     score += hits * 50
             if score > best_score:
                 best_score, best_sheet = score, ws_try
         target_ws = best_sheet or wb.worksheets[0]
 
-    header_row = 1
-    best_hits = 0
-    for r in range(1, min(12, target_ws.max_row + 1)):
-        vals = [str(target_ws.cell(r, c).value or '').strip().lower() for c in range(1, min(80, target_ws.max_column + 1))]
-        hits = sum(1 for v in vals if any(w in v for w in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'color', 'size', 'image', 'hsn', 'product type']))
-        if hits > best_hits:
-            best_hits = hits
-            header_row = r
+    # Row 1 metadata check (e.g. Amazon Dynamic Template: labelRow=3&attributeRow=4&dataRow=7)
+    row1_meta = " ".join(str(target_ws.cell(1, c).value or '') for c in range(1, min(15, target_ws.max_column + 1)))
+    m_lbl = re.search(r'labelRow=(\d+)', row1_meta)
+    m_attr = re.search(r'attributeRow=(\d+)', row1_meta)
+    m_data = re.search(r'dataRow=(\d+)', row1_meta)
+
+    header_row = int(m_lbl.group(1)) if m_lbl else 1
+    attr_row = int(m_attr.group(1)) if m_attr else None
+    explicit_start_row = int(m_data.group(1)) if m_data else None
+
+    if not m_lbl:
+        best_hits = 0
+        for r in range(1, min(12, target_ws.max_row + 1)):
+            vals = [str(target_ws.cell(r, c).value or '').strip().lower() for c in range(1, min(80, target_ws.max_column + 1))]
+            hits = sum(1 for v in vals if any(w in v for w in ['sku', 'style', 'brand', 'title', 'mrp', 'price', 'color', 'size', 'image', 'hsn', 'product type', 'item name']))
+            if hits > best_hits:
+                best_hits = hits
+                header_row = r
+
+    # Build lookup map from 'Dropdown Lists' / validation sheets
+    dropdown_lookup = {}
+    for sname in wb.sheetnames:
+        if any(k in sname.lower() for k in ['dropdown', 'validation', 'valid value', 'master']):
+            vws = wb[sname]
+            for vc in range(1, vws.max_column + 1):
+                ptd_prefix = str(vws.cell(2, vc).value or '').strip()
+                attr_key = str(vws.cell(3, vc).value or vws.cell(1, vc).value or '').strip()
+                if not attr_key:
+                    continue
+                opts = [
+                    str(vws.cell(vr, vc).value).strip()
+                    for vr in range(4, vws.max_row + 1)
+                    if vws.cell(vr, vc).value not in (None, '')
+                ]
+                if not opts:
+                    opts = [
+                        str(vws.cell(vr, vc).value).strip()
+                        for vr in range(2, vws.max_row + 1)
+                        if vws.cell(vr, vc).value not in (None, '') and str(vws.cell(vr, vc).value).strip() != attr_key
+                    ]
+                if opts:
+                    k_clean = attr_key.lower().replace('#', '')
+                    dropdown_lookup[k_clean] = opts
+                    if ptd_prefix:
+                        dropdown_lookup[f"{ptd_prefix.lower()}{k_clean}"] = opts
 
     defined_ranges = {}
     if hasattr(wb, 'defined_names'):
@@ -118,6 +154,14 @@ def extract_template_schema(wb):
         f = str(formula or '').strip().lstrip('=')
         if not f:
             return []
+        # Handle INDIRECT("SHIRTrtip_vendor_code1.value")
+        ind_m = re.match(r'^INDIRECT\s*\(\s*"([^"]+)"\s*\)$', f, flags=re.I)
+        if ind_m:
+            ind_key = ind_m.group(1).strip().lower().replace('#', '')
+            if ind_key in dropdown_lookup:
+                return dropdown_lookup[ind_key]
+            f = ind_m.group(1).strip()
+
         if f.startswith('"') and f.endswith('"'):
             return [x.strip() for x in f[1:-1].split(',') if x.strip()]
         if f.lower() in defined_ranges:
@@ -156,17 +200,13 @@ def extract_template_schema(wb):
     except Exception:
         pass
 
-    for sname in wb.sheetnames:
-        if any(k in sname.lower() for k in ['validation', 'dropdown', 'valid value', 'master']):
-            vws = wb[sname]
-            for vc in range(1, vws.max_column + 1):
-                vh = str(vws.cell(1, vc).value or vws.cell(3, vc).value or '').strip().lower()
-                if vh:
-                    opts = [str(vws.cell(vr, vc).value).strip() for vr in range(2, min(vws.max_row + 1, 400)) if vws.cell(vr, vc).value not in (None, '')]
-                    for c in range(1, target_ws.max_column + 1):
-                        th = str(target_ws.cell(header_row, c).value or '').splitlines()[0].strip().lower()
-                        if th and (th == vh or th.lstrip('*') == vh.lstrip('*')):
-                            col_dropdowns.setdefault(c, []).extend(opts)
+    # Fallback attribute-row matching (e.g. rtip_vendor_code#1.value -> rtip_vendor_code1.value)
+    if attr_row and dropdown_lookup:
+        for c in range(1, target_ws.max_column + 1):
+            if c not in col_dropdowns:
+                a_val = str(target_ws.cell(attr_row, c).value or '').strip().lower().replace('#', '')
+                if a_val in dropdown_lookup:
+                    col_dropdowns[c] = list(dropdown_lookup[a_val])
 
     headers = {}
     for c in range(1, target_ws.max_column + 1):
@@ -177,15 +217,16 @@ def extract_template_schema(wb):
             if c in col_dropdowns:
                 col_dropdowns[c] = list(dict.fromkeys(col_dropdowns[c]))
 
-    start_row = header_row + 1
-    while start_row <= target_ws.max_row:
-        row_txt = " ".join(str(target_ws.cell(start_row, c).value or '').lower() for c in range(1, min(15, target_ws.max_column + 1)))
-        if any(k in row_txt for k in ['mandatory', 'optional', 'free text', 'dropdown', 'example', 'fields + description']):
-            start_row += 1
-        elif any(target_ws.cell(start_row, c).value not in (None, '') for c in range(1, 5)):
-            start_row += 1
-        else:
-            break
+    if explicit_start_row:
+        start_row = explicit_start_row
+    else:
+        start_row = header_row + 1
+        while start_row <= target_ws.max_row:
+            row_txt = " ".join(str(target_ws.cell(start_row, c).value or '').lower() for c in range(1, min(15, target_ws.max_column + 1)))
+            if any(k in row_txt for k in ['mandatory', 'optional', 'required', 'free text', 'dropdown', 'example', 'fields + description', 'rtip_vendor_code', 'vendor_sku']):
+                start_row += 1
+            else:
+                break
 
     return target_ws, header_row, start_row, headers, col_dropdowns
 
@@ -320,14 +361,20 @@ def ask_gemini_for_master_item(item, headers, col_dropdowns, user_ctx, single_br
     if not api_key:
         raise ValueError("Gemini API Key missing hai! Secrets ya Quick API Keys Setup me GEMINI_API_KEY dalein.")
 
+    # Track unique header names so duplicate headers (e.g. Recommended Browse Nodes x3) don't overwrite
+    seen_headers = set()
     schema_lines = []
     for c, h_name in headers.items():
         col_let = get_column_letter(c)
-        if col_let in ('A', 'B', 'J') or any(w in h_name.lower() for w in ['image', 'media_location', 'swatch']):
+        if col_let in ('A', 'B', 'J') or any(w in h_name.lower() for w in ['image', 'media_location', 'swatch', 'existing asin']):
             continue
+        if h_name in seen_headers:
+            continue
+        seen_headers.add(h_name)
+
         opts = col_dropdowns.get(c, [])
         if opts:
-            sample_opts = opts[:100]
+            sample_opts = opts[:120]
             schema_lines.append(f'- Col {col_let} ("{h_name}"): STRICTLY CHOOSE ONE FROM {json.dumps(sample_opts, ensure_ascii=False)}')
         else:
             schema_lines.append(f'- Col {col_let} ("{h_name}"): Free text / number')
@@ -347,13 +394,14 @@ Item Details:
 - Global Fallbacks -> MRP: "{user_ctx.get('mrp', '')}", Selling Price: "{user_ctx.get('selling_price', '')}", Stock: "{user_ctx.get('quantity', 10)}", GST%: "{user_ctx.get('mp_gst', 5)}", HSN: "{user_ctx.get('hsn', '')}"
 
 CRITICAL RULES:
-1. **Column C (Product Type)**: Look closely at the garment in the image and pick the MOST RELEVANT product type from Column C's dropdown list.
-2. **Column H (Title)**: Generate the product title based on the garment visible in the image, strictly following this exact structure and style:
+1. **Column C ("Product Type")**: Look closely at the garment in the image and pick the MOST RELEVANT product type from Column C's dropdown list (e.g., "SHIRT").
+2. **Column H ("Item Name" / Title)**: Generate the product title based on the garment visible in the image, strictly following this exact structure and style:
    `{brand_for_title} Shirt for Women | Striped Button Down Shirt | Full Sleeve Flared Cuffs Tailored Fit | Collared Neck Formal Casual Office Wear Western Blouse Tops for Ladies ({item['sku']})`
    (Replace garment attributes like Striped/Solid/Dyed, Sleeve style, Cuff/Fit, Neck type to accurately match the actual image, and always end with `({item['sku']})`).
-3. **Columns N, O, P and ALL other attribute columns**: Inspect the image carefully (collar/neck, sleeve type, cuff style, fit, pattern, fabric texture, color, closure, length, occasion) and select the MOST RELEVANT exact option from each column's dropdown list.
+3. **Columns N ("Product Category"), O ("Product Subcategory"), P & ALL other attribute columns**: Inspect the image carefully (gender, category, subcategory, collar/neck, sleeve type, cuff style, fit, pattern, fabric/material, color, closure, length, lifestyle/occasion, department, target gender, age range) and select the MOST RELEVANT exact option from each column's dropdown list.
 4. **Model Name / Style Code**: Use "{item['model_group']}" whenever a column asks for Model Name, Model Number, or Style Code so all color/size variants of the same design share the exact same Model Name.
-5. Return ONLY a valid JSON object mapping the exact column header names to their chosen values.
+5. Do NOT fill grey/system/external ASIN columns unless needed; focus on all product & dropdown columns.
+6. Return ONLY a valid JSON object mapping the exact column header names to their chosen values.
 
 Template Columns to Fill:
 {chr(10).join(schema_lines)}
@@ -439,6 +487,16 @@ def run_universal(tpl_file, ctx):
         if not items:
             raise ValueError("Master Excel file me koi valid SKU ya Size data nahi mila.")
 
+        # Template me start_row (e.g. Row 7) se pehle se maujood sample/purana data clear karein
+        max_col_idx = max(headers.keys()) if headers else ws.max_column
+        no_fill = PatternFill(fill_type=None)
+        if ws.max_row >= start_row:
+            for old_r in range(start_row, ws.max_row + 1):
+                for old_c in range(1, max_col_idx + 1):
+                    cell = ws.cell(old_r, old_c)
+                    cell.value = None
+                    cell.fill = no_fill
+
         # Column A (1): Dropship select karna
         col_a_opts = col_dropdowns.get(1, [])
         dropship_val = "Dropship"
@@ -447,9 +505,13 @@ def run_universal(tpl_file, ctx):
                 dropship_val = opt
                 break
 
-        # Column J (10): Brand dropdown check (1 brand -> auto-fill, multiple -> blank + highlight)
+        # Column J (10): Brand dropdown check (case-insensitive unique brands check)
         col_j_opts = [o for o in col_dropdowns.get(10, []) if o.strip()]
-        single_brand_val = col_j_opts[0] if len(col_j_opts) == 1 else None
+        unique_brand_names = {}
+        for b in col_j_opts:
+            unique_brand_names.setdefault(b.strip().lower(), b.strip())
+        # Agar sirf 1 brand hai (jaise "Asmeriyo" aur "ASMERIYO" ek hi brand ke case variants hain) toh select karein
+        single_brand_val = list(unique_brand_names.values())[0] if len(unique_brand_names) == 1 else None
         warn_yellow_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
 
         # Model Name grouping aur group highlight palette
@@ -467,7 +529,11 @@ def run_universal(tpl_file, ctx):
         ai_cache = {}
         curr_r = start_row
         preview_rows = []
-        max_col_idx = max(headers.keys()) if headers else ws.max_column
+
+        # Duplicate headers (e.g. Recommended Browse Nodes #2, #3) ko skip karne ke liye first column track karein
+        primary_col_for_header = {}
+        for c, h_name in headers.items():
+            primary_col_for_header.setdefault(h_name, c)
 
         for it in items:
             cache_key = it["base_sku"]
@@ -481,6 +547,10 @@ def run_universal(tpl_file, ctx):
                 col_let = get_column_letter(c)
                 h_low = h_name.lower()
 
+                # Duplicate secondary columns (jaise P, Q, R me se Q aur R) ko blank chhod dein
+                if primary_col_for_header.get(h_name) != c and col_let not in ('A', 'B', 'J'):
+                    continue
+
                 if col_let == 'A':
                     val = dropship_val
                 elif col_let == 'B':
@@ -490,19 +560,19 @@ def run_universal(tpl_file, ctx):
                 else:
                     val = ai_data.get(h_name, "")
 
-                    if col_let == 'H' or 'title' in h_low:
+                    if col_let == 'H' or any(k in h_low for k in ['item name', 'title']):
                         if val:
                             val = re.sub(r'\([^)]+\)\s*$', f"({it['sku']})", str(val).strip())
                             if f"({it['sku']})" not in val:
                                 val = f"{val} ({it['sku']})"
 
-                    if h_low.lstrip('*') in ('size', 'brand size', 'standard size', 'variation', 'size value', 'apparel size value'):
+                    if h_low.lstrip('*') in ('size', 'brand size', 'standard size', 'variation', 'size value', 'apparel size value', 'shirt size'):
                         val = it["size"]
 
                     if any(k in h_low for k in ['model name', 'model number', 'style code', 'model_name']):
                         val = it["model_group"]
 
-                    if not val and any(k in h_low for k in ['selling price', 'asp', 'offer price', 'your price']):
+                    if not val and any(k in h_low for k in ['selling price', 'asp', 'offer price', 'your price', 'list price', 'mrp']):
                         val = it["meta"].get("asp", "")
                     if not val and any(k in h_low for k in ['cost', 'tp', 'transfer price']):
                         val = it["meta"].get("tp", "")
