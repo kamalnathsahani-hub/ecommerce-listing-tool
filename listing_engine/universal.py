@@ -15,6 +15,56 @@ def _get_gemini_key():
     except Exception:
         return ""
 
+def _call_gemini_generate(api_key, payload):
+    """Latest available Gemini flash models par request bhejta hai, aur agar sab fail hon to key ke available models auto-discover karta hai."""
+    candidate_models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.0-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+    ]
+    errors = []
+
+    def _try_model(m_name):
+        clean_m = m_name.replace("models/", "")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent"
+        try:
+            res = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, 60))
+            if res.ok:
+                text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(re.search(r'\{[\s\S]*\}', text).group(0)), None
+            return None, f"{clean_m} ({res.status_code}): {res.text[:180]}"
+        except Exception as e:
+            return None, f"{clean_m} (Exception): {str(e)[:120]}"
+
+    for m in candidate_models:
+        data, err = _try_model(m)
+        if data is not None:
+            return data
+        errors.append(err)
+
+    # Auto-discover active models from user's API key if hardcoded names return 404
+    try:
+        list_res = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": api_key},
+            timeout=(10, 20)
+        )
+        if list_res.ok:
+            for item in list_res.json().get("models", []):
+                m_id = item.get("name", "").replace("models/", "")
+                methods = item.get("supportedGenerationMethods", [])
+                if "generateContent" in methods and "flash" in m_id.lower() and m_id not in candidate_models:
+                    data, err = _try_model(m_id)
+                    if data is not None:
+                        return data
+                    errors.append(err)
+    except Exception:
+        pass
+
+    raise RuntimeError("Gemini API Error across models:\n" + "\n".join(errors))
+
 def extract_template_schema(wb):
     """Kisi bhi marketplace Excel sheet se asli data sheet, headers aur dropdowns detect karta hai."""
     skip_words = (
@@ -161,7 +211,6 @@ def derive_model_group(sku_str, d_no=""):
     """Similar SKUs jinka sirf color/size alag hai unka common Model Name nikalta hai."""
     clean = re.sub(r'-(XS|S|M|L|XL|XXL|2XL|3XL|4XL|5XL|FREE\s*SIZE)$', '', sku_str.strip(), flags=re.I)
     parts = clean.split('-')
-    # Agar format '123-D-Maroon' hai toh '123-D' model base banega; agar '123-Maroon' hai toh '123'
     if len(parts) >= 3:
         return "-".join(parts[:-1])
     elif len(parts) == 2:
@@ -175,7 +224,6 @@ def parse_master_listing_excel(master_bytes):
     wb = openpyxl.load_workbook(io.BytesIO(master_bytes), data_only=True)
     ws = wb.active
 
-    # 1. Embedded images ko row number ke saath map karna
     row_images = {}
     for img in getattr(ws, '_images', []):
         try:
@@ -184,7 +232,6 @@ def parse_master_listing_excel(master_bytes):
         except Exception:
             pass
 
-    # 2. Header row detect karna
     hdr_row = 1
     col_map = {}
     for r in range(1, min(15, ws.max_row + 1)):
@@ -225,15 +272,12 @@ def parse_master_listing_excel(master_bytes):
         raw_sku = str(ws.cell(r, c_sku).value or '').strip() if c_sku else ''
         raw_size = str(ws.cell(r, c_size).value or '').strip() if c_size else ''
 
-        # Empty separator row skip
         if not raw_sku and not raw_size:
             continue
 
-        # Agar is row par image anchor hai toh update karein, warna upar wale variant ki image carry forward karein
         if r in row_images:
             last_img_bytes = row_images[r]
 
-        # Metadata carry forward (jab niche ke sizes me Category/Color/Fabric blank ho)
         for key_name, c_idx in [('d_no', c_dno), ('category', c_cat), ('color', c_color),
                                 ('fabric', c_fabric), ('pattern', c_pattern), ('sleeve', c_sleeve),
                                 ('tp', c_tp), ('asp', c_asp)]:
@@ -242,8 +286,6 @@ def parse_master_listing_excel(master_bytes):
                 if val not in (None, ''):
                     last_meta[key_name] = str(val).strip()
 
-        # Case A: SKU column me full SKU hai (e.g., 123-D-Maroon-S)
-        # Case B: SKU column me base SKU hai (123-D-Maroon) aur Size me S, phir niche SKU blank aur Size M, L, XL
         if raw_sku:
             parts = raw_sku.split('-')
             if len(parts) > 1 and parts[-1].upper() in known_sizes:
@@ -255,7 +297,6 @@ def parse_master_listing_excel(master_bytes):
                 size_val = raw_size or "Free Size"
                 full_sku = f"{last_base_sku}-{size_val}" if raw_size else last_base_sku
         else:
-            # raw_sku blank hai par raw_size present hai
             if not last_base_sku:
                 continue
             size_val = raw_size
@@ -327,16 +368,7 @@ Template Columns to Fill:
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}
     }
 
-    last_err = ""
-    for model_name in ("gemini-3.8-flash", "gemini-2.5-flash"):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        res = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, 60))
-        if res.ok:
-            text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(re.search(r'\{[\s\S]*\}', text).group(0))
-        last_err = f"Gemini API Error ({res.status_code} on {model_name}): {res.text[:300]}"
-
-    raise RuntimeError(last_err)
+    return _call_gemini_generate(api_key, payload)
 
 def ask_gemini_to_fill_template(image_bytes, folder_name, headers, col_dropdowns, user_ctx):
     """Existing folder-based flow (unchanged)."""
@@ -388,16 +420,7 @@ Template Columns:
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"}
     }
 
-    last_err = ""
-    for model_name in ("gemini-3.8-flash", "gemini-2.5-flash"):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        res = requests.post(url, params={"key": api_key}, json=payload, timeout=(15, 60))
-        if res.ok:
-            text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return json.loads(re.search(r'\{[\s\S]*\}', text).group(0))
-        last_err = f"Gemini API Error ({res.status_code} on {model_name}): {res.text[:300]}"
-
-    raise RuntimeError(last_err)
+    return _call_gemini_generate(api_key, payload)
 
 def run_universal(tpl_file, ctx):
     """Main entry point called by 1_Listing_Tool.py when 'Universal' is selected."""
@@ -433,15 +456,14 @@ def run_universal(tpl_file, ctx):
         unique_models = list(dict.fromkeys(it["model_group"] for it in items))
         highlight_groups = len(unique_models) > 1
         group_palette = [
-            PatternFill(start_color="E8F4FD", end_color="E8F4FD", fill_type="solid"),  # Soft Blue
-            PatternFill(start_color="EBF7EE", end_color="EBF7EE", fill_type="solid"),  # Soft Green
-            PatternFill(start_color="F5EEFA", end_color="F5EEFA", fill_type="solid"),  # Soft Lavender
-            PatternFill(start_color="FFF3E6", end_color="FFF3E6", fill_type="solid"),  # Soft Peach
-            PatternFill(start_color="E6F7F5", end_color="E6F7F5", fill_type="solid"),  # Soft Mint
+            PatternFill(start_color="E8F4FD", end_color="E8F4FD", fill_type="solid"),
+            PatternFill(start_color="EBF7EE", end_color="EBF7EE", fill_type="solid"),
+            PatternFill(start_color="F5EEFA", end_color="F5EEFA", fill_type="solid"),
+            PatternFill(start_color="FFF3E6", end_color="FFF3E6", fill_type="solid"),
+            PatternFill(start_color="E6F7F5", end_color="E6F7F5", fill_type="solid"),
         ]
         model_fill_map = {m: group_palette[idx % len(group_palette)] for idx, m in enumerate(unique_models)}
 
-        # Image-level AI caching: ek hi base_sku (same photo) ke S, M, L, XL ke liye baar-baar API call nahi hogi
         ai_cache = {}
         curr_r = start_row
         preview_rows = []
@@ -468,28 +490,23 @@ def run_universal(tpl_file, ctx):
                 else:
                     val = ai_data.get(h_name, "")
 
-                    # Title me current row ka exact SKU inject karna (agar base SKU cached tha)
                     if col_let == 'H' or 'title' in h_low:
                         if val:
                             val = re.sub(r'\([^)]+\)\s*$', f"({it['sku']})", str(val).strip())
                             if f"({it['sku']})" not in val:
                                 val = f"{val} ({it['sku']})"
 
-                    # Size override
                     if h_low.lstrip('*') in ('size', 'brand size', 'standard size', 'variation', 'size value', 'apparel size value'):
                         val = it["size"]
 
-                    # Model Name override
                     if any(k in h_low for k in ['model name', 'model number', 'style code', 'model_name']):
                         val = it["model_group"]
 
-                    # Price / Cost from master sheet agar AI ne blank chhoda ho
                     if not val and any(k in h_low for k in ['selling price', 'asp', 'offer price', 'your price']):
                         val = it["meta"].get("asp", "")
                     if not val and any(k in h_low for k in ['cost', 'tp', 'transfer price']):
                         val = it["meta"].get("tp", "")
 
-                # Strict dropdown enforcement jahan dropdown available hai
                 if c in col_dropdowns and val not in (None, ''):
                     val = enforce_strict_dropdown(val, col_dropdowns[c])
 
@@ -498,13 +515,11 @@ def run_universal(tpl_file, ctx):
                     if len(row_preview) < 8:
                         row_preview[f"{col_let}:{h_name}"] = str(val)[:55]
 
-            # Model group color highlight (jab multiple product/model groups hon)
             if highlight_groups:
                 grp_fill = model_fill_map[it["model_group"]]
                 for c_idx in range(1, max_col_idx + 1):
                     ws.cell(curr_r, c_idx).fill = grp_fill
 
-            # Column J (Brand) multiple options hone par blank + highlight
             if not single_brand_val and 10 <= max_col_idx:
                 ws.cell(curr_r, 10).value = None
                 ws.cell(curr_r, 10).fill = warn_yellow_fill
