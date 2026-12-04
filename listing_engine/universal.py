@@ -1,13 +1,19 @@
 import streamlit as st
 import openpyxl
-from openpyxl.styles import PatternFill
+from openpyxl.styles import PatternFill, Font
 from openpyxl.utils import get_column_letter
-import io, os, re, json, base64, difflib, requests
+from datetime import datetime
+import io, os, re, json, base64, difflib, requests, urllib.parse
 from listing_engine.common_utils import (
     load_workbook_clean, pick_template_sheet, ungroup_worksheet,
     get_dropdown_options_for_column, smart_pick_dropdown_value,
     HIGHLIGHT_FILL, HIGHLIGHT_FONT, SET_FILLS
 )
+
+# Highlight styles matching user's corrected sheet
+RED_CHECK_FILL = PatternFill(start_color="FFFF0000", end_color="FFFF0000", fill_type="solid")
+RED_CHECK_FONT = Font(color="FFFFFFFF", bold=True)
+SOFT_BLUE_ACCENT_FILL = PatternFill(start_color="FFB3E5FC", end_color="FFB3E5FC", fill_type="solid")
 
 def _get_gemini_key():
     try:
@@ -98,9 +104,38 @@ def _detect_amz_rows(ws):
             break
     return best_r, None, start_r
 
+def _extract_row1_injected_options(ws):
+    """Row 1 settings (injectedEnumerations & vendorCodes) se hidden dropdown options decode karta hai."""
+    extra_opts = {}
+    r1_str = " ".join(str(ws.cell(1, c).value or '') for c in range(1, min(15, ws.max_column + 1)))
+    try:
+        m_inj = re.search(r'injectedEnumerations=([^&\s]+)', r1_str)
+        if m_inj:
+            raw_b64 = urllib.parse.unquote(m_inj.group(1))
+            inj_data = json.loads(base64.b64decode(raw_b64).decode('utf-8', errors='ignore'))
+            for k, v in inj_data.items():
+                if isinstance(v, dict) and v.get('allowedValues'):
+                    vals = [x.strip() for x in str(v['allowedValues']).split(',') if x.strip()]
+                    if vals:
+                        extra_opts[k.lower()] = vals
+    except Exception:
+        pass
+
+    try:
+        m_vc = re.search(r'vendorCodes=([^&\s]+)', r1_str)
+        if m_vc:
+            raw_b64 = urllib.parse.unquote(m_vc.group(1))
+            vc_list = json.loads(base64.b64decode(raw_b64).decode('utf-8', errors='ignore'))
+            if isinstance(vc_list, list):
+                codes = [str(item.get('vendorCode', '')).strip() for item in vc_list if item.get('vendorCode')]
+                if codes:
+                    extra_opts.setdefault('rtip_vendor_code.value', codes)
+    except Exception:
+        pass
+    return extra_opts
+
 def extract_template_schema(wb):
     """Amazon Dynamic Template (Template-SHIRT) ya kisi bhi marketplace template se sahi sheet, headers aur dropdowns nikalta hai."""
-    # 1. Exact sheet selection (amazon_sc.py ki tarah Template-* ya pick_template_sheet)
     target_ws = None
     for sname in wb.sheetnames:
         s_low = sname.strip().lower()
@@ -116,8 +151,8 @@ def extract_template_schema(wb):
         pass
 
     header_row, attr_row, start_row = _detect_amz_rows(target_ws)
+    injected_opts = _extract_row1_injected_options(target_ws)
 
-    # 2. 'Dropdown Lists' / validation sheet se sabhi lists map karna
     dropdown_lookup = {}
     for sname in wb.sheetnames:
         if any(k in sname.lower() for k in ['dropdown', 'validation', 'valid value', 'master']):
@@ -144,7 +179,6 @@ def extract_template_schema(wb):
                     if ptd_prefix:
                         dropdown_lookup[f"{ptd_prefix.lower()}{k_clean}"] = opts
 
-    # 3. Har column ke headers aur dropdown options collect karna
     headers = {}
     col_dropdowns = {}
     for c in range(1, target_ws.max_column + 1):
@@ -154,19 +188,20 @@ def extract_template_schema(wb):
         clean_h = raw_h.splitlines()[0].strip()
         headers[c] = clean_h
 
-        # Pehle common_utils ka built-in dropdown reader try karein
         opts = get_dropdown_options_for_column(target_ws, c) or []
 
-        # Agar INDIRECT("SHIRT...") ki wajah se empty aaye, toh attribute_row se Dropdown Lists lookup karein
         if not opts and attr_row:
-            a_val = str(target_ws.cell(attr_row, c).value or '').strip().lower().replace('#', '')
+            a_raw = str(target_ws.cell(attr_row, c).value or '').strip().lower()
+            a_val = a_raw.replace('#', '')
+            a_no_num = re.sub(r'#?\d+', '', a_raw)
             if a_val in dropdown_lookup:
                 opts = list(dropdown_lookup[a_val])
             else:
-                # Try with sheet PTD prefix (e.g. SHIRT + rtip_vendor_code1.value)
                 ptd = re.sub(r'^template[\s_\-]*', '', target_ws.title.strip(), flags=re.I).lower()
                 if f"{ptd}{a_val}" in dropdown_lookup:
                     opts = list(dropdown_lookup[f"{ptd}{a_val}"])
+                elif a_no_num in injected_opts:
+                    opts = list(injected_opts[a_no_num])
 
         if opts:
             col_dropdowns[c] = list(dict.fromkeys(opts))
@@ -181,7 +216,7 @@ def enforce_strict_dropdown(val, options):
         return val
     v_str = str(val or '').strip()
     if not v_str:
-        return str_opts[0]
+        return ""
     for o in str_opts:
         if o.lower() == v_str.lower():
             return o
@@ -189,7 +224,7 @@ def enforce_strict_dropdown(val, options):
         if v_str.lower() in o.lower() or o.lower().startswith(f"{v_str.lower()} (") or re.sub(r'\s*\([^)]*\)', '', o).strip().lower() == v_str.lower():
             return o
     close = difflib.get_close_matches(v_str, str_opts, n=1, cutoff=0.45)
-    return close[0] if close else str_opts[0]
+    return close[0] if close else ""
 
 def derive_model_group(sku_str, d_no=""):
     """Similar SKUs jinka sirf color/size alag hai unka common Model Name nikalta hai."""
@@ -300,7 +335,6 @@ def parse_master_listing_excel(master_bytes):
     return items
 
 def _is_skippable_system_col(h_name, attr_code=""):
-    """Irrelevant/system/grey columns ko filter karta hai taaki AI prompt compact aur 100% accurate rahe."""
     hl = h_name.lower()
     al = attr_code.lower()
     skip_terms = [
@@ -309,7 +343,11 @@ def _is_skippable_system_col(h_name, attr_code=""):
         'relationship', 'variation theme', 'compliance', 'regulation', 'ghs',
         'gpsr', 'league', 'athlete', 'team name', 'sport type', 'decade',
         'ultraviolet', 'buyer age', 'ships globally', 'order aggregate',
-        'customizable', 'browse nodes', 'recommended_browse_nodes'
+        'customizable', 'animal_theme', 'animal theme', 'subject_character',
+        'subject character', 'size_to', 'size to range', 'collection_item',
+        'collection item', 'import_designation', 'import designation',
+        'back#1.style', 'back style', 'embellishment_feature', 'embellishment feature',
+        'theme#1', 'theme'
     ]
     return any(t in hl or t in al for t in skip_terms)
 
@@ -322,21 +360,21 @@ def ask_gemini_for_master_item(item, headers, attr_codes, col_dropdowns, user_ct
     for c, h_name in headers.items():
         col_let = get_column_letter(c)
         a_code = attr_codes.get(c, "")
-        if col_let in ('A', 'B', 'J') or _is_skippable_system_col(h_name, a_code):
+        # Fixed/hardcoded columns ko AI se skip karein taaki exact rules apply hon
+        if col_let in ('A', 'B', 'J', 'W', 'X', 'Y', 'BU', 'CD', 'DQ', 'DV', 'FE', 'FF', 'FG', 'FH', 'FI', 'FJ', 'FK', 'FL', 'FM', 'FN', 'FO', 'FP', 'FQ', 'FT', 'FU', 'FV'):
             continue
-
-        # Multi-occurrence columns (jaise Special Feature #2..#5, Lifestyle #2..#5) skip karein, sirf #1 fill karein
+        if _is_skippable_system_col(h_name, a_code):
+            continue
         if any(f"#{i}." in a_code or f"{i}.value" in a_code for i in range(2, 10)) and "bullet_point" not in a_code:
             continue
 
         key_id = f"Col_{col_let}"
         opts = col_dropdowns.get(c, [])
         if opts:
-            sample_opts = opts[:90]
+            sample_opts = opts[:100]
             schema_lines.append(f'- "{key_id}" ({h_name}): STRICTLY CHOOSE ONE FROM {json.dumps(sample_opts, ensure_ascii=False)}')
         else:
-            # Free text sirf core product fields ke liye bhejein
-            if col_let in ('H', 'I') or any(k in h_name.lower() for k in ['item name', 'title', 'description', 'bullet', 'keyword', 'color', 'fabric', 'material', 'model', 'size', 'price', 'mrp', 'cost', 'weight', 'length', 'width', 'height', 'care', 'manufacturer', 'packer']):
+            if col_let in ('H', 'I', 'O', 'P', 'BL', 'BN', 'BQ', 'BS', 'CG', 'DC', 'ES', 'EZ', 'FC', 'FR') or any(k in h_name.lower() for k in ['item name', 'title', 'highlight', 'description', 'bullet', 'keyword', 'color', 'fabric', 'material', 'subcategory', 'browse', 'weight', 'length', 'mrp', 'price', 'hsn']):
                 schema_lines.append(f'- "{key_id}" ({h_name}): Free text / number')
 
     brand_for_title = single_brand_val or user_ctx.get('brand') or "Asmeriyo"
@@ -349,18 +387,26 @@ Item Details:
 - Full SKU: "{item['sku']}"
 - Size: "{item['size']}"
 - Model Name / Group: "{item['model_group']}"
-- Master Sheet Hints: Category="{meta.get('category', '')}", Color="{meta.get('color', '')}", Fabric="{meta.get('fabric', '')}", Pattern="{meta.get('pattern', '')}", Sleeve="{meta.get('sleeve', '')}", ASP/Price="{meta.get('asp', user_ctx.get('selling_price', ''))}", TP/Cost="{meta.get('tp', '')}"
+- Master Sheet Hints: Category="{meta.get('category', '')}", Color="{meta.get('color', '')}", Fabric="{meta.get('fabric', '')}", Pattern="{meta.get('pattern', '')}", Sleeve="{meta.get('sleeve', '')}", ASP/Price="{meta.get('asp', user_ctx.get('selling_price', ''))}"
 - Brand Name for Title: "{brand_for_title}"
-- Global Fallbacks -> MRP: "{user_ctx.get('mrp', '')}", Selling Price: "{user_ctx.get('selling_price', '')}", Stock: "{user_ctx.get('quantity', 10)}", GST%: "{user_ctx.get('mp_gst', 5)}", HSN: "{user_ctx.get('hsn', '')}", Manufacturer/Packer: "{user_ctx.get('mfg', '')}"
+- User Inputs -> MRP: "{user_ctx.get('mrp', '')}", HSN: "{user_ctx.get('hsn', '')}"
 
 CRITICAL RULES:
-1. Return a JSON object where keys are the exact `"Col_X"` identifiers listed below (e.g. `"Col_C"`, `"Col_H"`, `"Col_N"`, `"Col_O"`, etc.).
-2. **Col_C (Product Type)**: Pick the MOST RELEVANT product type from Col_C's dropdown list based on the image (e.g., `"SHIRT"`).
-3. **Col_H (Item Name / Title)**: Write the product title based on the garment visible in the image, strictly following this exact format:
-   `{brand_for_title} Shirt for Women | Striped Button Down Shirt | Full Sleeve Flared Cuffs Tailored Fit | Collared Neck Formal Casual Office Wear Western Blouse Tops for Ladies ({item['sku']})`
-   (Adjust pattern, sleeve style, cuff/fit, collar/neck to match the image accurately, and always end with `({item['sku']})`).
-4. **Col_N (Product Category), Col_O (Product Subcategory), and ALL other dropdown columns**: Inspect the image carefully (gender, category, subcategory, collar style, sleeve length, cuff style, fit type, pattern, fabric/material, color map, color, closure, length, lifestyle/occasion, department, target gender, age range) and select the MOST RELEVANT exact string from each column's dropdown list.
-5. **Model Name / Style Code**: Use "{item['model_group']}" for Model Name / Style Code fields so all color/size variants of the same design share the exact same Model Name.
+1. Return a JSON object where keys are the exact `"Col_X"` identifiers listed below.
+2. **Col_C (Product Type)**: Pick the MOST RELEVANT product type from Col_C's dropdown list based on the image (e.g. `"SHIRT"`).
+3. **Col_H (Item Name / Title)**: Write the product title based on the garment visible in the image, strictly following this exact structure:
+   `{brand_for_title} Shirt for Women | Dyed Button Down Shirt | Full Sleeve Flared Cuffs Tailored Fit | Collared Neck Formal Casual Office Wear Western Blouse Tops for Ladies ({item['sku']})`
+   (Adjust pattern, sleeve style, cuff/fit, neck/collar to accurately match the image, and always end with `({item['sku']})`).
+4. **Col_N (Product Category), Col_O (Product Subcategory), Col_P (Recommended Browse Nodes)**:
+   - Col_N: Pick best matching category from dropdown (e.g. `"2700 Women's Tops"`).
+   - Col_O: Fill accurate subcategory matching the image (e.g. `"2720 Women's Shirts"`).
+   - Col_P: Fill accurate browse node matching the image (e.g. `"Women's Blouses & Shirts"`).
+5. **Col_BL (Fabric Type) & Col_BN (Item Type Name)**:
+   - Col_BL: Exact fabric from master sheet/image (e.g. `"Lycra"`).
+   - Col_BN: Exact item type matching the image (e.g. `"Button Down Shirt"` or `"Shirt"`).
+6. **Col_DN (Product Supply Type)**: Choose `"Year Round Replenishable"` if available in dropdown.
+7. **Weights (Col_EZ Item Weight & Col_FR Item Package Weight)**: Must NEVER exceed `450` grams! Keep Item Weight around `250`–`350` grams and Item Package Weight around `300`–`350` grams (number only, e.g. `"250"`, `"300"`).
+8. **All Other Dropdown Columns (Collar Style, Neck Style, Top Style, Sleeve Cuff Style, Sleeve Length, Sleeve Type, Fit Type, Pattern, Color Map, Color, Closure Type, Hemline Form, Formality Level, Department, Target Gender, Age Range, Fabric Stretch, etc.)**: Inspect the image carefully and pick the MOST RELEVANT exact option from each dropdown list.
 
 Columns to Fill:
 {chr(10).join(schema_lines)}
@@ -429,6 +475,18 @@ Template Columns:
 
     return _call_gemini_generate(api_key, payload)
 
+def _clamp_weight_max_450(val, default_w="300"):
+    """Weight ko hamesha maximum 450 grams tak hi limit rakhta hai."""
+    nums = re.findall(r'\d+(?:\.\d+)?', str(val or ''))
+    if not nums:
+        return default_w
+    w = float(nums[0])
+    if w <= 0:
+        return default_w
+    if w > 450:
+        w = 450
+    return str(int(w)) if w == int(w) else str(round(w, 2))
+
 def run_universal(tpl_file, ctx):
     """Main entry point called by 1_Listing_Tool.py when 'Universal' is selected."""
     wb = load_workbook_clean(tpl_file, tpl_file.name)
@@ -450,7 +508,6 @@ def run_universal(tpl_file, ctx):
         if not items:
             raise ValueError("Master Excel file me koi valid SKU ya Size data nahi mila.")
 
-        # Template me start_row (e.g. Row 7) se pehle se maujood sample/purana data clear karein
         max_col_idx = max(headers.keys()) if headers else ws.max_column
         no_fill = PatternFill(fill_type=None)
         if ws.max_row >= start_row:
@@ -460,11 +517,11 @@ def run_universal(tpl_file, ctx):
                     cell.value = None
                     cell.fill = no_fill
 
-        # Column A (1): Dropdown me se jisme "Dropship" likha ho wahi select karna
+        # Column A (1): Dropdown me se jisme "Dropship" ya "RCCLU" likha ho wahi select karna
         col_a_opts = col_dropdowns.get(1, [])
-        dropship_val = "Dropship"
+        dropship_val = col_a_opts[0] if col_a_opts else "Dropship"
         for opt in col_a_opts:
-            if "dropship" in opt.lower():
+            if "dropship" in opt.lower() or "rcclu" in opt.lower():
                 dropship_val = opt
                 break
 
@@ -474,12 +531,13 @@ def run_universal(tpl_file, ctx):
         for b in col_j_opts:
             unique_brand_names.setdefault(b.strip().lower(), b.strip())
         single_brand_val = list(unique_brand_names.values())[0] if len(unique_brand_names) == 1 else None
-        warn_yellow_fill = HIGHLIGHT_FILL
 
-        # Model Name grouping aur group highlight palette
         unique_models = list(dict.fromkeys(it["model_group"] for it in items))
         highlight_groups = len(unique_models) > 1
         model_fill_map = {m: SET_FILLS[idx % len(SET_FILLS)] for idx, m in enumerate(unique_models)}
+
+        today_yyyymmdd = datetime.now().strftime("%Y%m%d")
+        mfg_info_val = str(ctx.get('mfg') or '').strip() or "R C Clothing_Surat-395004"
 
         ai_cache = {}
         curr_r = start_row
@@ -492,6 +550,8 @@ def run_universal(tpl_file, ctx):
 
             ai_data = ai_cache[cache_key]
             row_preview = {"Sheet": ws.title, "SKU": it["sku"], "Model": it["model_group"], "Size": it["size"]}
+            red_highlight_cols = set()
+            soft_blue_cols = set()
 
             for c, h_name in headers.items():
                 col_let = get_column_letter(c)
@@ -499,12 +559,42 @@ def run_universal(tpl_file, ctx):
                 a_low = attr_codes.get(c, "").lower()
                 key_id = f"Col_{col_let}"
 
+                # 1. Fixed & Instruction-Driven Columns
                 if col_let == 'A':
                     val = dropship_val
                 elif col_let == 'B':
                     val = it["sku"]
                 elif col_let == 'J':
                     val = single_brand_val if single_brand_val else ""
+                elif col_let in ('W', 'BU') or 'model_number' in a_low or 'part_number' in a_low:
+                    val = it["sku"]
+                elif col_let == 'X' or 'model_name' in a_low:
+                    val = it["model_group"]
+                    red_highlight_cols.add(c)
+                elif col_let in ('Y', 'CD', 'DQ', 'DV') or any(k in a_low for k in ['manufacturer', 'importer_contact', 'packer_contact']):
+                    val = mfg_info_val
+                    red_highlight_cols.add(c)
+                elif col_let == 'FE' or 'earliest_shipping_date' in a_low:
+                    val = today_yyyymmdd
+                    red_highlight_cols.add(c)
+                # Item & Package Dimensions: Always 10 x 8 x 1.3 Inches (Volumetric 350g)
+                elif col_let in ('FF', 'FL') or a_low.endswith('dimensions#1.length.value'):
+                    val = "10"
+                elif col_let in ('FH', 'FN') or a_low.endswith('dimensions#1.width.value'):
+                    val = "8"
+                elif col_let in ('FJ', 'FP') or a_low.endswith('dimensions#1.height.value'):
+                    val = "1.3"
+                elif col_let in ('FG', 'FI', 'FK', 'FM', 'FO', 'FQ') or (
+                    'dimensions#1.' in a_low and a_low.endswith('.unit')
+                ):
+                    val = "Inches"
+                # Order Aggregate Type = Each, Items per Inner Pack = 1, Country of Origin = India
+                elif col_let == 'FT' or 'order_aggregate_type' in a_low:
+                    val = "Each"
+                elif col_let == 'FU' or 'items_per_inner_pack' in a_low:
+                    val = 1
+                elif col_let == 'FV' or 'country_of_origin' in a_low:
+                    val = "India"
                 else:
                     val = ai_data.get(key_id, ai_data.get(h_name, ""))
 
@@ -514,33 +604,69 @@ def run_universal(tpl_file, ctx):
                             if f"({it['sku']})" not in val:
                                 val = f"{val} ({it['sku']})"
 
-                    if h_low.lstrip('*') in ('size', 'brand size', 'standard size', 'variation', 'size value', 'apparel size value', 'shirt size') or a_low.endswith('.size'):
+                    if h_low.lstrip('*') in ('size', 'brand size', 'standard size', 'variation', 'size value', 'apparel size value', 'shirt size', 'shirt size value') or a_low.endswith('shirt_size#1.size'):
                         val = it["size"]
 
-                    if any(k in h_low for k in ['model name', 'model number', 'style code']) or 'model_name' in a_low:
-                        val = it["model_group"]
+                    if col_let == 'BL' or 'fabric_type' in a_low:
+                        if it["meta"].get("fabric"):
+                            val = it["meta"]["fabric"]
+                        soft_blue_cols.add(c)
 
-                    if not val and any(k in h_low for k in ['selling price', 'asp', 'offer price', 'your price', 'list price', 'mrp']):
-                        val = it["meta"].get("asp", "")
-                    if not val and any(k in h_low for k in ['cost', 'tp', 'transfer price']):
-                        val = it["meta"].get("tp", "")
+                    if col_let == 'BN' or 'item_type_name' in a_low:
+                        soft_blue_cols.add(c)
 
+                    # Weight cap: Maximum 450 Grams anywhere weight appears
+                    if col_let == 'EZ' or 'item_weight#1.value' in a_low:
+                        val = _clamp_weight_max_450(val, "250")
+                    elif col_let == 'FR' or 'item_package_weight#1.value' in a_low:
+                        val = _clamp_weight_max_450(val, "300")
+                    elif col_let in ('FA', 'FS') or (a_low.endswith('weight#1.unit')):
+                        val = "Grams"
+
+                    # MRP (Col FC): User input -> Master ASP -> AI value, and Red Highlight for user verification
+                    if col_let == 'FC' or 'maximum_retail_price' in a_low or 'list_price' in a_low:
+                        if ctx.get('mrp'):
+                            val = str(ctx['mrp']).strip()
+                        elif not val and it["meta"].get("asp"):
+                            val = it["meta"]["asp"]
+                        red_highlight_cols.add(c)
+
+                    # HSN Code (Col DC): User input priority
+                    if col_let == 'DC' or 'external_product_information#1.value' in a_low:
+                        if ctx.get('hsn'):
+                            val = str(ctx['hsn']).strip()
+
+                # Dropdown validation jahan dropdown available hai
                 if c in col_dropdowns and val not in (None, ''):
-                    val = smart_pick_dropdown_value(col_dropdowns[c], desired=val, header_name=h_name) or enforce_strict_dropdown(val, col_dropdowns[c])
+                    picked = smart_pick_dropdown_value(col_dropdowns[c], desired=val, header_name=h_name)
+                    val = picked if picked else enforce_strict_dropdown(val, col_dropdowns[c])
 
                 if val not in (None, ''):
                     ws.cell(curr_r, c).value = val
                     if len(row_preview) < 9:
                         row_preview[f"{col_let}:{h_name}"] = str(val)[:55]
 
+            # 2. Row-level Model Group Highlight (soft pastel)
             if highlight_groups:
                 grp_fill = model_fill_map[it["model_group"]]
                 for c_idx in range(1, max_col_idx + 1):
                     ws.cell(curr_r, c_idx).fill = grp_fill
 
+            # 3. Soft Blue Accent for Fabric Type (BL) & Item Type Name (BN)
+            for sb_c in soft_blue_cols:
+                if sb_c <= max_col_idx:
+                    ws.cell(curr_r, sb_c).fill = SOFT_BLUE_ACCENT_FILL
+
+            # 4. Red Highlight for Manual Check Columns (Model Name X, Mfg/Packer Y/CD/DQ/DV, MRP FC, Earliest Shipping Date FE)
+            for rc in red_highlight_cols:
+                if rc <= max_col_idx:
+                    ws.cell(curr_r, rc).fill = RED_CHECK_FILL
+                    ws.cell(curr_r, rc).font = RED_CHECK_FONT
+
+            # 5. Column J (Brand) multiple options hone par blank + Yellow Highlight
             if not single_brand_val and 10 <= max_col_idx:
                 ws.cell(curr_r, 10).value = None
-                ws.cell(curr_r, 10).fill = warn_yellow_fill
+                ws.cell(curr_r, 10).fill = HIGHLIGHT_FILL
 
             preview_rows.append(row_preview)
             curr_r += 1
