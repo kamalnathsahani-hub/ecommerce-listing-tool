@@ -23,10 +23,11 @@ from listing_engine.amazon_sc import run_seller_central, convert_vc_to_sc
 from listing_engine.meesho import analyze_meesho_template, run_meesho
 from listing_engine.myntra import run_myntra
 from listing_engine.flipkart import run_generic_marketplace
+from listing_engine.universal import run_universal
 
 st.set_page_config(page_title="Multi-Marketplace Auto Listing Generator", layout="wide")
 st.title("📦 Multi-Marketplace Auto Listing Generator")
-st.caption("Ajio | Amazon VC | VC➜SC | Amazon SC | Flipkart | Meesho | Myntra + 🤖 AI Vision, Smart Size Chart & HSN Auto-Highlight")
+st.caption("Ajio | Amazon VC | VC➜SC | Amazon SC | Flipkart | Meesho | Myntra | Universal + 🤖 AI Vision, Smart Size Chart & HSN Auto-Highlight")
 
 _keys_cfg = get_runtime_keys()
 IMGBB_API_KEY = _keys_cfg["IMGBB_API_KEY"]
@@ -34,7 +35,7 @@ GEMINI_API_KEY = _keys_cfg["GEMINI_API_KEY"]
 NVIDIA_API_KEY = _keys_cfg["NVIDIA_API_KEY"]
 GROQ_API_KEY = _keys_cfg["GROQ_API_KEY"]
 
-MP_LIST = ["Ajio", "Amazon - Vendor Central", "Convert: Vendor Central ➜ Seller Central", "Amazon - Seller Central", "Flipkart", "Meesho", "Myntra"]
+MP_LIST = ["Ajio", "Amazon - Vendor Central", "Convert: Vendor Central ➜ Seller Central", "Amazon - Seller Central", "Flipkart", "Meesho", "Myntra", "Universal"]
 if st.session_state.get("pl_mp_sel", "Ajio") == "Ajio":
     col_m1, col_m2 = st.columns([2, 1])
     with col_m1: marketplace = st.selectbox("Marketplace Chunein:", MP_LIST, key="pl_mp_sel")
@@ -137,7 +138,7 @@ def render_convert_ui():
                 with st.expander("Technical details"): st.code(traceback.format_exc())
 
 def render_listing_ui():
-    is_ajio, is_meesho = (marketplace == "Ajio"), (marketplace == "Meesho")
+    is_ajio, is_meesho, is_universal = (marketplace == "Ajio"), (marketplace == "Meesho"), (marketplace == "Universal")
     if 'pl_vision_results' not in st.session_state: st.session_state['pl_vision_results'] = {}
     st.success(f"✨ **{marketplace} Listing Engine Active** — AI Dynamic Dropdown Matcher | White-Balanced Pixel Guard | Universal Size Chart | Auto-HSN Catch & Highlight")
 
@@ -252,6 +253,12 @@ def render_listing_ui():
     elif marketplace == "Myntra":
         with st.expander("🌸 Myntra Specific Pricing Field (Season, Year, Occasion & Fit Auto-Selected by AI)", expanded=True):
             sc_selling_price = st.text_input("Article / Selling Price (optional):", value="", key="pl_my_price", placeholder="e.g. 799")
+    elif is_universal:
+        with st.expander("🤖 Universal AI Template Fields (Kisi bhi Marketplace Template ko AI khud read karke fill karega)", expanded=True):
+            cu1, cu2, cu3 = st.columns(3)
+            with cu1: sc_selling_price = st.text_input("Selling Price INR (optional):", value="", key="pl_uni_price", placeholder="e.g. 499")
+            with cu2: sc_quantity = st.number_input("Stock / Inventory Count:", min_value=0, value=0, key="pl_uni_inv")
+            with cu3: mp_gst = st.selectbox("GST %:", [5, 12, 18], index=0, key="pl_uni_gst")
 
     st.divider()
 
@@ -318,6 +325,10 @@ def render_listing_ui():
                     elif marketplace == "Myntra":
                         out, preview, added, m_sheet = run_myntra(tpl_file, ctx)
                         st.success(f"🎉 Myntra template (`{m_sheet}`) filled! Total **{added}** variants add hue.")
+                    elif is_universal:
+                        with st.spinner("🤖 Universal AI Engine template headers aur dropdowns read karke file fill kar raha hai..."):
+                            out, preview, added, u_sheet = run_universal(tpl_file, ctx)
+                        st.success(f"🎉 Universal AI template (`{u_sheet}`) filled! Total **{added}** variants add hue.")
                     else:
                         out, preview, added = run_generic_marketplace(tpl_file, ctx, marketplace)
                         st.success(f"🎉 {marketplace} template filled! Total {added} variants.")
