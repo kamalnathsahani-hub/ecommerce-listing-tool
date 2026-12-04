@@ -143,6 +143,8 @@ def render_listing_ui():
     st.success(f"✨ **{marketplace} Listing Engine Active** — AI Dynamic Dropdown Matcher | White-Balanced Pixel Guard | Universal Size Chart | Auto-HSN Catch & Highlight")
 
     pl_folders, pl_zip_images, pl_size_charts = [], {}, {}
+    master_excel = None
+
     st.subheader("1. Product Images, SKUs & Size Chart (ZIP Upload)")
     col_in1, col_in2 = st.columns(2)
     with col_in1:
@@ -164,6 +166,17 @@ def render_listing_ui():
                 elif pl_folders:
                     st.caption("📐 ZIP me alag se size chart image nahi mili — Smart Garment Measurement Intelligence automatically use hogi.")
             except Exception as e: st.error(f"ZIP error: {e}")
+
+        if is_universal:
+            st.write("##### 📊 Ya Master Product Excel Upload Karein (Optional — ZIP ke bina)")
+            master_excel = st.file_uploader(
+                "Master Product Sheet (.xlsx) — e.g. Z17 RC Clothing:",
+                type=["xlsx"],
+                key="universal_master_excel"
+            )
+            if master_excel:
+                st.success(f"✅ Master Excel Attached: `{master_excel.name}` (SKUs, Sizes & Embedded Images yahin se liye jayenge)")
+
     with col_in2:
         st.write("##### 🌐 Live CDN & Cloud Hosting")
         auto_cdn = st.checkbox("Images ko auto CDN links (ImgBB) me convert karein", value=True, key="pl_auto_cdn")
@@ -268,8 +281,9 @@ def render_listing_ui():
 
     if st.button("🚀 Perfect Listing File Generate Karein", type="primary", key="pl_generate"):
         manual_list = [s.strip() for s in manual_skus.split('\n') if s.strip()] if not is_ajio else []
+        has_master_excel = (is_universal and master_excel is not None)
         if not tpl_file: st.error("Kripya Marketplace Template Excel file upload karein!")
-        elif not pl_folders and not manual_list: st.error("Kripya Product ZIP file upload karein!")
+        elif not pl_folders and not manual_list and not has_master_excel: st.error("Kripya Product ZIP file (ya Universal me Master Product Excel) upload karein!")
         else:
             sizes_list = [s.strip() for s in sizes_input.split(',') if s.strip()]
             try:
@@ -306,7 +320,7 @@ def render_listing_ui():
                             vr.update(new_res)
                     st.session_state['vision_results'] = vr
 
-                    ctx = {'folders': folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'dropbox': dropbox_url.strip(), 'live_links_cache': {}, 'size_chart_urls': {}, 'folder_images_count': {f: (len(pl_zip_images[f]) if f in pl_zip_images else 4) for f in folders}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'quantity': int(sc_quantity), 'selling_price': str(sc_selling_price).strip(), 'sc_ship_template': str(sc_ship_template).strip(), 'meesho_return_price': str(meesho_return_price).strip(), 'meesho_gst': int(meesho_gst), 'mp_gst': int(mp_gst), 'td': int(default_td), 'default_category': None, 'vision_results': vr, 'upload_failures': []}
+                    ctx = {'folders': folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'dropbox': dropbox_url.strip(), 'live_links_cache': {}, 'size_chart_urls': {}, 'folder_images_count': {f: (len(pl_zip_images[f]) if f in pl_zip_images else 4) for f in folders}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'quantity': int(sc_quantity), 'selling_price': str(sc_selling_price).strip(), 'sc_ship_template': str(sc_ship_template).strip(), 'meesho_return_price': str(meesho_return_price).strip(), 'meesho_gst': int(meesho_gst), 'mp_gst': int(mp_gst), 'td': int(default_td), 'default_category': None, 'vision_results': vr, 'upload_failures': [], 'master_excel_file': master_excel}
 
                     if auto_cdn and (pl_zip_images or pl_size_charts):
                         with st.spinner("⚡ ZIP folders ki images ko ImgBB API ke thru high-speed parallel upload kiya ja raha hai (10-Key Auto-Rotation)..."):
