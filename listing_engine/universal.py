@@ -10,7 +10,7 @@ from listing_engine.common_utils import (
     HIGHLIGHT_FILL, HIGHLIGHT_FONT, SET_FILLS
 )
 
-# Highlight styles matching user's corrected sheet
+# Red highlight for manual check/update columns
 RED_CHECK_FILL = PatternFill(start_color="FFFF0000", end_color="FFFF0000", fill_type="solid")
 RED_CHECK_FONT = Font(color="FFFFFFFF", bold=True)
 SOFT_BLUE_ACCENT_FILL = PatternFill(start_color="FFB3E5FC", end_color="FFB3E5FC", fill_type="solid")
@@ -277,6 +277,7 @@ def parse_master_listing_excel(master_bytes):
     c_fabric = _get_col('fabric', 'material')
     c_pattern = _get_col('pattern')
     c_sleeve = _get_col('sleeve')
+    c_items_cnt = _get_col('number of item', 'no of item', 'pack')
     c_tp = _get_col('tp', 'transfer price', 'cost')
     c_asp = _get_col('asp', 'selling price', 'mrp', 'price')
 
@@ -299,7 +300,7 @@ def parse_master_listing_excel(master_bytes):
 
         for key_name, c_idx in [('d_no', c_dno), ('category', c_cat), ('color', c_color),
                                 ('fabric', c_fabric), ('pattern', c_pattern), ('sleeve', c_sleeve),
-                                ('tp', c_tp), ('asp', c_asp)]:
+                                ('num_items', c_items_cnt), ('tp', c_tp), ('asp', c_asp)]:
             if c_idx:
                 val = ws.cell(r, c_idx).value
                 if val not in (None, ''):
@@ -334,20 +335,29 @@ def parse_master_listing_excel(master_bytes):
 
     return items
 
-def _is_skippable_system_col(h_name, attr_code=""):
+def _is_ignored_column(col_let, h_name, attr_code=""):
+    """User instructions ke mutabik jin columns ko ignore/blank rakhna hai unhe filter karta hai."""
     hl = h_name.lower()
     al = attr_code.lower()
+    # Explicitly ignored columns from user feedback:
+    # 4. Shirt Size To Range (BG)
+    # 7. Theme (BV..BZ)
+    # 10. Back Style (CR..CV)
+    # 11. Embellishment Feature (CW..DA)
+    # 16. Animal Theme (EI)
+    if col_let in ('BG', 'BV', 'BW', 'BX', 'BY', 'BZ', 'CR', 'CS', 'CT', 'CU', 'CV', 'CW', 'CX', 'CY', 'CZ', 'DA', 'EI'):
+        return True
     skip_terms = [
         'image', 'media_location', 'swatch', 'existing asin', 'suggested_asin',
         'external product id', 'external_product_id', 'parentage', 'parent sku',
         'relationship', 'variation theme', 'compliance', 'regulation', 'ghs',
         'gpsr', 'league', 'athlete', 'team name', 'sport type', 'decade',
-        'ultraviolet', 'buyer age', 'ships globally', 'order aggregate',
-        'customizable', 'animal_theme', 'animal theme', 'subject_character',
-        'subject character', 'size_to', 'size to range', 'collection_item',
-        'collection item', 'import_designation', 'import designation',
+        'ultraviolet', 'buyer age', 'ships globally', 'customizable',
+        'animal_theme', 'animal theme', 'subject_character', 'subject character',
+        'size_to', 'size to range', 'collection_item', 'collection item',
+        'import_designation', 'import designation',
         'back#1.style', 'back style', 'embellishment_feature', 'embellishment feature',
-        'theme#1', 'theme'
+        'theme#', 'theme'
     ]
     return any(t in hl or t in al for t in skip_terms)
 
@@ -360,10 +370,10 @@ def ask_gemini_for_master_item(item, headers, attr_codes, col_dropdowns, user_ct
     for c, h_name in headers.items():
         col_let = get_column_letter(c)
         a_code = attr_codes.get(c, "")
-        # Fixed/hardcoded columns ko AI se skip karein taaki exact rules apply hon
+        # Fixed/hardcoded columns ko AI se skip karein
         if col_let in ('A', 'B', 'J', 'W', 'X', 'Y', 'BU', 'CD', 'DQ', 'DV', 'FE', 'FF', 'FG', 'FH', 'FI', 'FJ', 'FK', 'FL', 'FM', 'FN', 'FO', 'FP', 'FQ', 'FT', 'FU', 'FV'):
             continue
-        if _is_skippable_system_col(h_name, a_code):
+        if _is_ignored_column(col_let, h_name, a_code):
             continue
         if any(f"#{i}." in a_code or f"{i}.value" in a_code for i in range(2, 10)) and "bullet_point" not in a_code:
             continue
@@ -374,7 +384,7 @@ def ask_gemini_for_master_item(item, headers, attr_codes, col_dropdowns, user_ct
             sample_opts = opts[:100]
             schema_lines.append(f'- "{key_id}" ({h_name}): STRICTLY CHOOSE ONE FROM {json.dumps(sample_opts, ensure_ascii=False)}')
         else:
-            if col_let in ('H', 'I', 'O', 'P', 'BL', 'BN', 'BQ', 'BS', 'CG', 'DC', 'ES', 'EZ', 'FC', 'FR') or any(k in h_name.lower() for k in ['item name', 'title', 'highlight', 'description', 'bullet', 'keyword', 'color', 'fabric', 'material', 'subcategory', 'browse', 'weight', 'length', 'mrp', 'price', 'hsn']):
+            if col_let in ('H', 'I', 'O', 'P', 'BL', 'BM', 'BN', 'BQ', 'BS', 'CG', 'DC', 'DP', 'ES', 'EZ', 'FC', 'FR') or any(k in h_name.lower() for k in ['item name', 'title', 'highlight', 'description', 'bullet', 'keyword', 'color', 'fabric', 'material', 'subcategory', 'browse', 'weight', 'length', 'mrp', 'price', 'hsn', 'number of items', 'unit count', 'pocket']):
                 schema_lines.append(f'- "{key_id}" ({h_name}): Free text / number')
 
     brand_for_title = single_brand_val or user_ctx.get('brand') or "Asmeriyo"
@@ -387,7 +397,7 @@ Item Details:
 - Full SKU: "{item['sku']}"
 - Size: "{item['size']}"
 - Model Name / Group: "{item['model_group']}"
-- Master Sheet Hints: Category="{meta.get('category', '')}", Color="{meta.get('color', '')}", Fabric="{meta.get('fabric', '')}", Pattern="{meta.get('pattern', '')}", Sleeve="{meta.get('sleeve', '')}", ASP/Price="{meta.get('asp', user_ctx.get('selling_price', ''))}"
+- Master Sheet Hints: Category="{meta.get('category', '')}", Color="{meta.get('color', '')}", Fabric="{meta.get('fabric', '')}", Pattern="{meta.get('pattern', '')}", Sleeve="{meta.get('sleeve', '')}", MasterItems="{meta.get('num_items', '')}", ASP/Price="{meta.get('asp', user_ctx.get('selling_price', ''))}"
 - Brand Name for Title: "{brand_for_title}"
 - User Inputs -> MRP: "{user_ctx.get('mrp', '')}", HSN: "{user_ctx.get('hsn', '')}"
 
@@ -398,15 +408,20 @@ CRITICAL RULES:
    `{brand_for_title} Shirt for Women | Dyed Button Down Shirt | Full Sleeve Flared Cuffs Tailored Fit | Collared Neck Formal Casual Office Wear Western Blouse Tops for Ladies ({item['sku']})`
    (Adjust pattern, sleeve style, cuff/fit, neck/collar to accurately match the image, and always end with `({item['sku']})`).
 4. **Col_N (Product Category), Col_O (Product Subcategory), Col_P (Recommended Browse Nodes)**:
-   - Col_N: Pick best matching category from dropdown (e.g. `"2700 Women's Tops"`).
-   - Col_O: Fill accurate subcategory matching the image (e.g. `"2720 Women's Shirts"`).
-   - Col_P: Fill accurate browse node matching the image (e.g. `"Women's Blouses & Shirts"`).
-5. **Col_BL (Fabric Type) & Col_BN (Item Type Name)**:
-   - Col_BL: Exact fabric from master sheet/image (e.g. `"Lycra"`).
-   - Col_BN: Exact item type matching the image (e.g. `"Button Down Shirt"` or `"Shirt"`).
-6. **Col_DN (Product Supply Type)**: Choose `"Year Round Replenishable"` if available in dropdown.
-7. **Weights (Col_EZ Item Weight & Col_FR Item Package Weight)**: Must NEVER exceed `450` grams! Keep Item Weight around `250`–`350` grams and Item Package Weight around `300`–`350` grams (number only, e.g. `"250"`, `"300"`).
-8. **All Other Dropdown Columns (Collar Style, Neck Style, Top Style, Sleeve Cuff Style, Sleeve Length, Sleeve Type, Fit Type, Pattern, Color Map, Color, Closure Type, Hemline Form, Formality Level, Department, Target Gender, Age Range, Fabric Stretch, etc.)**: Inspect the image carefully and pick the MOST RELEVANT exact option from each dropdown list.
+   - Inspect the product image carefully and choose the MOST RELEVANT category/subcategory/browse node from dropdowns (e.g., `"2700 Women's Tops"`, `"2720 Women's Shirts"`, `"Women's Blouses & Shirts"`).
+5. **Col_BM (Number of Items) & Col_CG (Unit Count)**:
+   - Look at the image: if it shows a single garment, set BOTH `Col_BM` and `Col_CG` to `"1"`. If the image clearly shows a combo/pack of 2 or 3 garments, set BOTH to `"2"` or `"3"`.
+6. **Col_DP (Number of Pockets)**:
+   - Fill pocket count (e.g. `"1"` or `"2"`) ONLY if pockets are applicable and clearly visible on the garment in the image; otherwise return `""` (empty string).
+7. **Col_DC (External Product Information / HSN)**:
+   - Provide the appropriate 8-digit Indian GST HSN code for this garment (e.g. `"62041200"` or `"62063000"`).
+8. **Col_BL (Fabric Type), Col_BN (Item Type Name), Col_DN (Product Supply Type)**:
+   - `Col_BL`: Exact fabric matching master sheet/image (e.g. `"Lycra"`).
+   - `Col_BN`: Exact item type matching image (e.g. `"Button Down Shirt"` or `"Shirt"`).
+   - `Col_DN`: Choose `"Year Round Replenishable"` from dropdown.
+9. **Weights (`Col_EZ` Item Weight & `Col_FR` Item Package Weight)**:
+   - Must NEVER exceed `450` grams! Keep Item Weight `250`–`350` and Item Package Weight `300`–`350` (numeric grams only).
+10. **All Other Dropdown Columns**: Inspect the image carefully (Collar Style, Neck Style, Top Style, Sleeve Cuff Style, Sleeve Length, Sleeve Type, Fit Type, Pattern, Color Map, Color, Closure Type, Hemline Form, Formality Level, Department, Target Gender, Age Range, Fabric Stretch) and pick the MOST RELEVANT exact option from each dropdown list.
 
 Columns to Fill:
 {chr(10).join(schema_lines)}
@@ -487,6 +502,13 @@ def _clamp_weight_max_450(val, default_w="300"):
         w = 450
     return str(int(w)) if w == int(w) else str(round(w, 2))
 
+def _parse_item_count(val, fallback="1"):
+    nums = re.findall(r'\d+', str(val or ''))
+    if not nums:
+        return int(fallback) if str(fallback).isdigit() else 1
+    n = int(nums[0])
+    return n if 1 <= n <= 20 else 1
+
 def run_universal(tpl_file, ctx):
     """Main entry point called by 1_Listing_Tool.py when 'Universal' is selected."""
     wb = load_workbook_clean(tpl_file, tpl_file.name)
@@ -525,7 +547,7 @@ def run_universal(tpl_file, ctx):
                 dropship_val = opt
                 break
 
-        # Column J (10): Brand dropdown check (case-insensitive unique brands check)
+        # Column J (10): Brand dropdown check
         col_j_opts = [o for o in col_dropdowns.get(10, []) if o.strip()]
         unique_brand_names = {}
         for b in col_j_opts:
@@ -553,31 +575,45 @@ def run_universal(tpl_file, ctx):
             red_highlight_cols = set()
             soft_blue_cols = set()
 
+            # Sync Number of Items (Point 5) & Unit Count (Point 9) from image/AI
+            raw_items_cnt = ai_data.get("Col_BM") or ai_data.get("Col_CG") or it["meta"].get("num_items") or "1"
+            synced_item_count = _parse_item_count(raw_items_cnt, "1")
+
             for c, h_name in headers.items():
                 col_let = get_column_letter(c)
                 h_low = h_name.lower()
                 a_low = attr_codes.get(c, "").lower()
                 key_id = f"Col_{col_let}"
 
-                # 1. Fixed & Instruction-Driven Columns
+                # Skip explicitly ignored columns (Points 4, 7, 10, 11, 16)
+                if _is_ignored_column(col_let, h_name, a_low):
+                    continue
+
                 if col_let == 'A':
                     val = dropship_val
                 elif col_let == 'B':
                     val = it["sku"]
                 elif col_let == 'J':
                     val = single_brand_val if single_brand_val else ""
+                # Point 2 & 6: Model Number & Part Number = same as Vendor SKU
                 elif col_let in ('W', 'BU') or 'model_number' in a_low or 'part_number' in a_low:
                     val = it["sku"]
+                # Model Name = group model name + Red highlight
                 elif col_let == 'X' or 'model_name' in a_low:
                     val = it["model_group"]
                     red_highlight_cols.add(c)
+                # Point 3, 8, 14, 15: Manufacturer & Contact Info + Red highlight for user check/update
                 elif col_let in ('Y', 'CD', 'DQ', 'DV') or any(k in a_low for k in ['manufacturer', 'importer_contact', 'packer_contact']):
                     val = mfg_info_val
                     red_highlight_cols.add(c)
+                # Point 5 & 9: Number of Items & Unit Count synced from image
+                elif col_let in ('BM', 'CG') or 'number_of_items' in a_low or a_low == 'unit_count#1.value':
+                    val = synced_item_count
+                # Point 18: Earliest Shipping Date = today's date (YYYYMMDD) + Red highlight
                 elif col_let == 'FE' or 'earliest_shipping_date' in a_low:
                     val = today_yyyymmdd
                     red_highlight_cols.add(c)
-                # Item & Package Dimensions: Always 10 x 8 x 1.3 Inches (Volumetric 350g)
+                # Point 19: Item & Package Dimensions always in Inches, volumetric < 450g (10 x 8 x 1.3 in => ~350g)
                 elif col_let in ('FF', 'FL') or a_low.endswith('dimensions#1.length.value'):
                     val = "10"
                 elif col_let in ('FH', 'FN') or a_low.endswith('dimensions#1.width.value'):
@@ -588,7 +624,7 @@ def run_universal(tpl_file, ctx):
                     'dimensions#1.' in a_low and a_low.endswith('.unit')
                 ):
                     val = "Inches"
-                # Order Aggregate Type = Each, Items per Inner Pack = 1, Country of Origin = India
+                # Point 20, 21, 22: Order Aggregate Type = Each, Items per Inner Pack = 1, Country of Origin = India
                 elif col_let == 'FT' or 'order_aggregate_type' in a_low:
                     val = "Each"
                 elif col_let == 'FU' or 'items_per_inner_pack' in a_low:
@@ -615,15 +651,19 @@ def run_universal(tpl_file, ctx):
                     if col_let == 'BN' or 'item_type_name' in a_low:
                         soft_blue_cols.add(c)
 
-                    # Weight cap: Maximum 450 Grams anywhere weight appears
-                    if col_let == 'EZ' or 'item_weight#1.value' in a_low:
-                        val = _clamp_weight_max_450(val, "250")
-                    elif col_let == 'FR' or 'item_package_weight#1.value' in a_low:
-                        val = _clamp_weight_max_450(val, "300")
-                    elif col_let in ('FA', 'FS') or (a_low.endswith('weight#1.unit')):
-                        val = "Grams"
+                    # Point 12: External Product Information (HSN) + Red highlight for user to check
+                    if col_let == 'DC' or 'external_product_information#1.value' in a_low:
+                        if ctx.get('hsn'):
+                            val = str(ctx['hsn']).strip()
+                        if val not in (None, ''):
+                            red_highlight_cols.add(c)
 
-                    # MRP (Col FC): User input -> Master ASP -> AI value, and Red Highlight for user verification
+                    # Point 13: Number of Pockets only if applicable & visible in image
+                    if col_let == 'DP' or 'number_of_pockets' in a_low:
+                        p_nums = re.findall(r'\d+', str(val or ''))
+                        val = int(p_nums[0]) if (p_nums and int(p_nums[0]) > 0) else ""
+
+                    # Point 17: Maximum Retail Price (MRP) + Red highlight for user to check
                     if col_let == 'FC' or 'maximum_retail_price' in a_low or 'list_price' in a_low:
                         if ctx.get('mrp'):
                             val = str(ctx['mrp']).strip()
@@ -631,10 +671,13 @@ def run_universal(tpl_file, ctx):
                             val = it["meta"]["asp"]
                         red_highlight_cols.add(c)
 
-                    # HSN Code (Col DC): User input priority
-                    if col_let == 'DC' or 'external_product_information#1.value' in a_low:
-                        if ctx.get('hsn'):
-                            val = str(ctx['hsn']).strip()
+                    # Weight cap: Maximum 450 Grams
+                    if col_let == 'EZ' or 'item_weight#1.value' in a_low:
+                        val = _clamp_weight_max_450(val, "250")
+                    elif col_let == 'FR' or 'item_package_weight#1.value' in a_low:
+                        val = _clamp_weight_max_450(val, "300")
+                    elif col_let in ('FA', 'FS') or a_low.endswith('weight#1.unit'):
+                        val = "Grams"
 
                 # Dropdown validation jahan dropdown available hai
                 if c in col_dropdowns and val not in (None, ''):
@@ -646,24 +689,24 @@ def run_universal(tpl_file, ctx):
                     if len(row_preview) < 9:
                         row_preview[f"{col_let}:{h_name}"] = str(val)[:55]
 
-            # 2. Row-level Model Group Highlight (soft pastel)
+            # Row-level Model Group Highlight (soft pastel)
             if highlight_groups:
                 grp_fill = model_fill_map[it["model_group"]]
                 for c_idx in range(1, max_col_idx + 1):
                     ws.cell(curr_r, c_idx).fill = grp_fill
 
-            # 3. Soft Blue Accent for Fabric Type (BL) & Item Type Name (BN)
+            # Soft Blue Accent for Fabric Type (BL) & Item Type Name (BN)
             for sb_c in soft_blue_cols:
                 if sb_c <= max_col_idx:
                     ws.cell(curr_r, sb_c).fill = SOFT_BLUE_ACCENT_FILL
 
-            # 4. Red Highlight for Manual Check Columns (Model Name X, Mfg/Packer Y/CD/DQ/DV, MRP FC, Earliest Shipping Date FE)
+            # Red Highlight for Manual Check Columns (X, Y, CD, DC, DQ, DV, FC, FE)
             for rc in red_highlight_cols:
                 if rc <= max_col_idx:
                     ws.cell(curr_r, rc).fill = RED_CHECK_FILL
                     ws.cell(curr_r, rc).font = RED_CHECK_FONT
 
-            # 5. Column J (Brand) multiple options hone par blank + Yellow Highlight
+            # Column J (Brand) multiple options hone par blank + Yellow Highlight
             if not single_brand_val and 10 <= max_col_idx:
                 ws.cell(curr_r, 10).value = None
                 ws.cell(curr_r, 10).fill = HIGHLIGHT_FILL
