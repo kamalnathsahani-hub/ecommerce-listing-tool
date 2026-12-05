@@ -26,32 +26,34 @@ st.markdown("""
 TOOL_DETAILS = {
     "1_Listing_Tool.py": {
         "icon": "📋",
-        "desc": "Multi-marketplace auto listing generator (Ajio, Amazon VC/SC, Flipkart, Meesho, Myntra, Universal)."
+        "title": "Auto Listing & Catalog Generator",
+        "desc": "AI-powered multi-marketplace listing generator (Ajio, Amazon VC/SC, Flipkart, Meesho, Myntra, Universal)."
     },
     "2_Pricing_Calculator.py": {
         "icon": "💰",
-        "desc": "Calculate marketplace fees, margins, and Amazon TP / selling prices."
+        "title": "Pricing & Amazon TP Calculator",
+        "desc": "Calculate marketplace fees, goal margins, ASP, and Amazon Transfer Price (TP) sheets."
     },
     "3_Unlock_AJIO_File.py": {
         "icon": "🔓",
-        "desc": "Unlock and process protected AJIO Excel sheets without losing formulas or dropdowns."
+        "title": "Excel Sheet Unlocker (AJIO / MP)",
+        "desc": "Unlock protected AJIO & marketplace Excel sheets without losing formulas or dropdowns."
     },
     "4_Inventory_Updater.py": {
         "icon": "📦",
-        "desc": "Bulk update Shopify stock & ATP inventory with unmapped SKU highlighting."
+        "title": "Shopify Stock (ATP) Updater",
+        "desc": "Bulk update Shopify inventory from ATP stock sheets with unmapped SKU highlighting."
     },
     "5_Daily_Sale_Report.py": {
         "icon": "📊",
-        "desc": "Generate Unicommerce/OMS daily sales, Ads priority & liquidation reports."
+        "title": "Daily Sales, Ads & Liquidation Report",
+        "desc": "Generate Unicommerce/OMS daily sales, Ads priority & slow-moving liquidation alerts."
     },
-    "6_Payment_Reco.py": {
+    "6_Payment_Reco_PnL.py": {
         "icon": "🧾",
-        "desc": "Unified OMS Guru, Uniware & Direct Marketplace Payment + Ads Reco with Multi-Month Comparison & SKU Action Plan."
+        "title": "Payment Reco & Monthly P&L",
+        "desc": "Unified OMS Guru, Uniware, Direct Marketplace & AJIO Ledger Reco with Multi-Month Comparison & SKU Action Plan."
     },
-    "9_Monthly_PnL.py": {
-        "icon": "📈",
-        "desc": "Track monthly profit & loss, returns, and pending payouts from AJIO ledger."
-    }
 }
 
 pages_dir = "pages"
@@ -67,16 +69,17 @@ if os.path.exists(pages_dir):
         # File name se number aur underscore hatakar clean title banana (e.g., "3_Unlock_AJIO_File.py" -> "Unlock AJIO File")
         clean_name = re.sub(r'^\d+_', '', filename).replace('.py', '').replace('_', ' ').replace('-', ' ')
         
-        # Dictionary se icon aur description lena (agar nahi hai toh default use hoga)
+        # Dictionary se icon, title aur description lena
         info = TOOL_DETAILS.get(filename, {})
         icon = info.get("icon", "🛠️")
+        display_title = info.get("title", clean_name)
         desc = info.get("desc", f"Open {clean_name} utility tool.")
         
         # Alternate columns mein card dikhana
         with cols[index % 2]:
             with st.container(border=True):
-                st.subheader(f"{icon} {clean_name}")
+                st.subheader(f"{icon} {display_title}")
                 st.write(desc)
-                st.page_link(f"pages/{filename}", label=f"Open {clean_name}", icon=icon)
+                st.page_link(f"pages/{filename}", label=f"Open {display_title}", icon=icon)
 else:
     st.warning("Pages folder nahi mila.")
