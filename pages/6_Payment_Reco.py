@@ -10,13 +10,17 @@ if _ROOT_DIR not in sys.path:
 from reco_engine import (
     add_month_columns,
     apply_cost_file,
+    apply_cost_master_to_df,
     build_channel_summary,
     build_cost_template,
     build_master_workbook,
     build_month_comparison,
+    build_parent_style_summary,
+    build_reprice_export,
     build_sku_action_plan,
     classify_table,
     detect_month_tag,
+    load_cost_master,
     normalize_direct_marketplace,
     normalize_oms_guru,
     normalize_snapdeal,
@@ -56,6 +60,9 @@ with st.sidebar:
     )
     if st.button("⬅️ Back to Home", use_container_width=True):
         st.switch_page("app.py")
+    st.divider()
+    _master_costs = load_cost_master()
+    st.caption(f"💾 Saved SKU Cost Library: **{len(_master_costs)}** SKUs")
 
 # --- STEP 1: SOURCE SELECTION ---
 SOURCE_MODES = {
@@ -132,11 +139,13 @@ if uploaded_files:
             else:
                 df = pd.concat(all_norms, ignore_index=True)
                 df = add_month_columns(df)
+                df, auto_cost_filled = apply_cost_master_to_df(df)
                 ads_df = pd.concat(ads_tables, ignore_index=True) if ads_tables else pd.DataFrame()
                 st.session_state["reco_parsed_data"] = {
                     "df": df,
                     "ads_df": ads_df,
                     "detected_log": detected_log,
+                    "auto_cost_filled": auto_cost_filled,
                 }
                 status.update(label=f"✅ {len(df):,} Order rows parsed successfully!", state="complete", expanded=False)
 
@@ -145,6 +154,8 @@ if uploaded_files:
         df = parsed_state["df"]
         ads_df = parsed_state["ads_df"]
         st.caption("Detected Tables: " + " | ".join(parsed_state["detected_log"]))
+        if parsed_state.get("auto_cost_filled", 0) > 0:
+            st.success(f"💾 Master SKU Cost Library se **{parsed_state['auto_cost_filled']:,}** rows ki Product Cost automatic fill ho gayi!")
 
         # --- OPTIONAL MISSING COST WORKFLOW ---
         zero_cost_ratio = (df["Effective_COGS"] == 0).mean() if len(df) > 0 else 0
@@ -162,12 +173,13 @@ if uploaded_files:
                 )
             with c2:
                 cost_upload = st.file_uploader("Upload Filled Cost File (XLSX/CSV)", type=["xlsx", "xls", "csv"], key="reco_cost_up")
+                save_master_chk = st.checkbox("Save these costs to Master SKU Cost Library (Next time auto-fill hoga)", value=True, key="reco_save_master")
             with c3:
                 skip_cost = st.checkbox("Skip Cost & Continue (COGS = 0)", value=False, key="reco_skip_cost")
 
             if cost_upload is not None:
-                df = apply_cost_file(df, cost_upload)
-                st.success("✅ Product Cost apply ho gayi!")
+                df = apply_cost_file(df, cost_upload, save_to_master=save_master_chk)
+                st.success("✅ Product Cost apply ho gayi!" + (" (Master Library me save bhi ho gayi)" if save_master_chk else ""))
             elif not skip_cost:
                 cost_ready = False
                 st.info("👆 P&L generate karne ke liye ya to filled Cost file upload karein ya 'Skip Cost & Continue' tick karein.")
@@ -180,6 +192,8 @@ if uploaded_files:
                     monthly_df, side_df = build_month_comparison(df, ads_df, gst_rate)
                     ch_df = build_channel_summary(df, gst_rate)
                     sku_act_df = build_sku_action_plan(df, ads_df, gst_rate)
+                    parent_df = build_parent_style_summary(sku_act_df)
+                    reprice_bytes, reprice_cnt = build_reprice_export(sku_act_df)
                     excel_bytes, ordered_mps = build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate)
                     build_st.update(label="✅ Complete P&L & Action Plan Ready!", state="complete", expanded=False)
                 st.session_state["reco_final_result"] = {
@@ -188,6 +202,9 @@ if uploaded_files:
                     "side_df": side_df,
                     "ch_df": ch_df,
                     "sku_act_df": sku_act_df,
+                    "parent_df": parent_df,
+                    "reprice_bytes": reprice_bytes,
+                    "reprice_cnt": reprice_cnt,
                     "ad_perf_df": ad_perf_df,
                     "has_ads": not ads_df.empty,
                     "excel_bytes": excel_bytes,
@@ -221,7 +238,7 @@ if uploaded_files:
             k4.metric("True Net Profit", f"₹{tot_np:,.0f}")
             k5.metric("Unpaid / Disputed", f"{int(ch_df['Unpaid / Disputed'].sum()):,}")
 
-        tab_titles = ["📅 Month-by-Month Comparison", "🎯 SKU Action Plan", "🏪 Channel Summary"]
+        tab_titles = ["📅 Month-by-Month Comparison", "🎯 SKU Action Plan", "👕 Parent Style P&L", "🏪 Channel Summary"]
         if res["has_ads"]:
             tab_titles.append("📣 Ad Performance & ROAS")
         tabs = st.tabs(tab_titles)
@@ -239,8 +256,19 @@ if uploaded_files:
         with tabs[1]:
             st.subheader("🎯 SKU & Product Action Plan (Kya Action Lena Hai)")
             sku_act = res["sku_act_df"]
-            action_opts = ["All"] + sorted(sku_act["Priority_Action"].unique().tolist())
-            sel_act = st.selectbox("Filter by Priority Action:", action_opts, key="reco_act_filter")
+            c_f1, c_f2 = st.columns([2, 1])
+            with c_f1:
+                action_opts = ["All"] + sorted(sku_act["Priority_Action"].unique().tolist())
+                sel_act = st.selectbox("Filter by Priority Action:", action_opts, key="reco_act_filter")
+            with c_f2:
+                if res.get("reprice_cnt", 0) > 0 and res.get("reprice_bytes"):
+                    st.download_button(
+                        label=f"💰 Export {res['reprice_cnt']} Loss/High-Return SKUs for Pricing Calculator",
+                        data=res["reprice_bytes"],
+                        file_name=f"Reprice_Input_{res['month_tag']}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
             view_act = sku_act if sel_act == "All" else sku_act[sku_act["Priority_Action"] == sel_act]
             show_cols = [
                 "Priority_Action", "Marketplace", "SKU_Code", "Product_Name",
@@ -251,11 +279,18 @@ if uploaded_files:
             st.dataframe(view_act[show_cols], use_container_width=True, hide_index=True)
 
         with tabs[2]:
+            st.subheader("👕 Parent-Style (Design-Level) P&L Summary")
+            if not res["parent_df"].empty:
+                st.dataframe(res["parent_df"], use_container_width=True, hide_index=True)
+            else:
+                st.info("Parent Style data available nahi hai.")
+
+        with tabs[3]:
             st.subheader("🏪 Channel-Wise Consolidated Summary")
             st.dataframe(ch_df, use_container_width=True, hide_index=True)
 
         if res["has_ads"]:
-            with tabs[3]:
+            with tabs[4]:
                 st.subheader("📣 Product-Wise Ad Performance & ROAS")
                 st.dataframe(
                     res["ad_perf_df"][[

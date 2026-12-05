@@ -4,7 +4,7 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from reco_engine.analytics import build_channel_summary, build_month_comparison, build_sku_action_plan
+from reco_engine.analytics import build_channel_summary, build_month_comparison, build_parent_style_summary, build_sku_action_plan
 from reco_engine.common import auto_fit_columns, get_return_action_plan
 
 
@@ -190,6 +190,47 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate=0.0):
     ws_act.freeze_panes = "E5"
     if len(sku_act) > 0:
         ws_act.auto_filter.ref = f"A4:{get_column_letter(len(act_cols))}{4 + len(sku_act)}"
+
+    # ---------------------------------------------------------
+    # 2B. PARENT_STYLE_PNL SHEET
+    # ---------------------------------------------------------
+    parent_df = build_parent_style_summary(sku_act)
+    if not parent_df.empty:
+        ws_par = wb.create_sheet(title="Parent_Style_PnL")
+        ws_par.views.sheetView[0].showGridLines = True
+        ws_par["A1"] = "PARENT-STYLE (DESIGN-LEVEL) P&L SUMMARY"
+        ws_par["A1"].font = FONT_SHEET_TITLE
+        par_hdrs = [
+            "Style Verdict", "Marketplace", "Parent Style", "SKU Variants",
+            "Total Orders", "Delivered", "Returns", "RTO", "Return %",
+            "Avg Price (₹)", "Delivered Profit (₹)", "Return Charges (₹)",
+            "Bad Loss (₹)", "Ad Spend (₹)", "Net Profit (₹)"
+        ]
+        par_keys = [
+            "Style_Verdict", "Marketplace", "Parent_Style", "SKU_Variants",
+            "Total_Orders", "Delivered", "Returns", "RTO", "Return_Rate_Pct",
+            "Avg_Price", "Del_Profit", "Ret_Charges", "Bad_Loss", "Ad_Spend", "Net_Profit"
+        ]
+        ws_par.row_dimensions[3].height = 26
+        for c, h in enumerate(par_hdrs, start=1):
+            cell = ws_par.cell(row=3, column=c, value=h)
+            cell.fill = FILL_SLATE
+            cell.font = FONT_TBL_HDR
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = BORDER_CELL
+        for r_i, (_, row) in enumerate(parent_df.iterrows(), start=4):
+            for c_i, key in enumerate(par_keys, start=1):
+                cell = ws_par.cell(row=r_i, column=c_i, value=row[key])
+                cell.font = FONT_VAL
+                cell.border = BORDER_CELL
+                if 4 <= c_i <= 8:
+                    cell.number_format = "#,##0"
+                elif c_i == 9:
+                    cell.number_format = '0.0"%"'
+                elif c_i >= 10:
+                    cell.number_format = "₹#,##0"
+        auto_fit_columns(ws_par, max_width=40, min_width=11, header_row=3)
+        ws_par.freeze_panes = "D4"
 
     # ---------------------------------------------------------
     # 3. AD PERFORMANCE SHEET (if ads data exists)

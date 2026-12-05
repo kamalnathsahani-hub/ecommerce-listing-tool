@@ -260,7 +260,7 @@ def build_cost_template(df):
     return out.getvalue()
 
 
-def apply_cost_file(df, cost_file):
+def apply_cost_file(df, cost_file, save_to_master=False):
     if cost_file.name.lower().endswith(".csv"):
         cdf = safe_read_csv(cost_file.getvalue())
     else:
@@ -272,6 +272,9 @@ def apply_cost_file(df, cost_file):
         st.error("❌ Cost file me 'SKU_Code' aur 'Unit_Cost' columns nahi mile.")
         return df
     cost_map = dict(zip(cdf[sku_c].apply(clean_sku_val), pd.to_numeric(cdf[cost_c], errors="coerce").fillna(0.0)))
+    if save_to_master:
+        from reco_engine.cost_master import save_cost_master
+        save_cost_master(cost_map)
     df = df.copy()
     df["Unit_COGS"] = df["SKU_Code"].map(cost_map).fillna(df["Unit_COGS"])
     df["Effective_COGS"] = df["Unit_COGS"] * df["Qty"]

@@ -305,3 +305,59 @@ def build_sku_action_plan(df, ads_df=None, gst_rate=0.0):
     rank_map = {"🔴": 1, "🟠": 2, "🟡": 3, "🚀": 4, "🟢": 5}
     sku_grp["Rank"] = sku_grp["Priority_Action"].apply(lambda x: rank_map.get(str(x)[:1], 9))
     return sku_grp.sort_values(["Rank", "Net_Profit", "Returns"], ascending=[True, True, False]).reset_index(drop=True)
+
+
+def build_parent_style_summary(sku_act_df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate SKU-level performance into Parent_Style (design-level) P&L."""
+    if sku_act_df.empty:
+        return pd.DataFrame()
+    p = sku_act_df.groupby(["Marketplace", "Parent_Style"], as_index=False).agg(
+        SKU_Variants=("SKU_Code", "count"),
+        Total_Orders=("Total_Orders", "sum"),
+        Delivered=("Delivered", "sum"),
+        Returns=("Returns", "sum"),
+        RTO=("RTO", "sum"),
+        Avg_Price=("Avg_Price", "mean"),
+        Del_Profit=("Del_Profit", "sum"),
+        Ret_Charges=("Ret_Charges", "sum"),
+        Bad_Loss=("Bad_Loss", "sum"),
+        Ad_Spend=("Ad_Spend", "sum"),
+        Net_Profit=("Net_Profit", "sum"),
+    )
+    denom = np.maximum(p["Delivered"] + p["Returns"] + p["RTO"], 1)
+    p["Return_Rate_Pct"] = ((p["Returns"] + p["RTO"]) / denom * 100).round(1)
+    p["Avg_Price"] = p["Avg_Price"].round(0)
+    p["Net_Profit"] = p["Net_Profit"].round(2)
+    p["Style_Verdict"] = np.where(
+        p["Net_Profit"] < 0,
+        "🔴 LOSS STYLE — Reprice / Pause",
+        np.where(
+            p["Return_Rate_Pct"] >= 40,
+            "🟠 HIGH RETURN STYLE — Audit Fit/Quality",
+            np.where(p["Delivered"] >= 10, "🟢 WINNER STYLE — Scale Stock & Ads", "🟢 HEALTHY"),
+        ),
+    )
+    return p.sort_values("Net_Profit", ascending=False).reset_index(drop=True)
+
+
+def build_reprice_export(sku_act_df: pd.DataFrame) -> tuple[bytes, int]:
+    """Export Loss & High-Return SKUs in Pricing Calculator input format."""
+    import io
+    need = sku_act_df[sku_act_df["Priority_Action"].str.startswith(("🔴", "🟠"))].copy()
+    if need.empty:
+        return b"", 0
+    export_df = pd.DataFrame({
+        "ASIN": need["SKU_Code"],
+        "SKU": need["SKU_Code"],
+        "Product Cost": need["Unit_COGS"],
+        "MRP": (need["Suggested_Price"] * 2).round(-1) - 1,
+        "Current Avg Price": need["Avg_Price"].round(0),
+        "Suggested New Price": need["Suggested_Price"],
+        "Current Net Profit": need["Net_Profit"],
+        "Return %": need["Return_Rate_Pct"],
+        "Priority Action": need["Priority_Action"],
+    })
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        export_df.to_excel(writer, index=False, sheet_name="Reprice_SKUs")
+    return buf.getvalue(), len(export_df)
