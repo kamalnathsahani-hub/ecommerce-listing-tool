@@ -125,17 +125,26 @@ def render_convert_ui():
                 ctx = {'quantity': 0, 'selling_price': '', 'mrp': '', 'sc_parent_model': '', 'parent_position': pos_map[parent_pos_choice]}
                 with st.spinner("Converting Vendor Central rows to Seller Central `Template` sheet..."):
                     out, preview, count, sheets_summary = convert_vc_to_sc(vc_file, sc_file, ctx)
-                if not count or out is None: st.warning("⚠️ VC file me koi data row nahi mili.")
+                if not count or out is None:
+                    st.warning("⚠️ VC file me koi data row nahi mili.")
+                    st.session_state.pop("vc_sc_last_result", None)
                 else:
-                    st.success(f"🎉 Converted **{count}** total rows into Seller Central `Template` sheet!")
-                    if sheets_summary: st.dataframe(sheets_summary, use_container_width=True)
-                    if preview: st.dataframe(preview, use_container_width=True)
                     base, ext = os.path.splitext(sc_file.name)
                     dl_name = f"{base}_from_VC{ext}"
-                    st.download_button(f"📥 Download Converted Seller Central File ({dl_name})", data=out, file_name=dl_name, mime=_mime_for(dl_name))
+                    st.session_state["vc_sc_last_result"] = {
+                        "out": out, "preview": preview, "count": count,
+                        "sheets_summary": sheets_summary, "dl_name": dl_name
+                    }
             except Exception as e:
                 st.error(f"Error: {e}")
                 with st.expander("Technical details"): st.code(traceback.format_exc())
+
+    vc_res = st.session_state.get("vc_sc_last_result")
+    if vc_res:
+        st.success(f"🎉 Converted **{vc_res['count']}** total rows into Seller Central `Template` sheet!")
+        if vc_res["sheets_summary"]: st.dataframe(vc_res["sheets_summary"], use_container_width=True)
+        if vc_res["preview"]: st.dataframe(vc_res["preview"], use_container_width=True)
+        st.download_button(f"📥 Download Converted Seller Central File ({vc_res['dl_name']})", data=vc_res["out"], file_name=vc_res["dl_name"], mime=_mime_for(vc_res["dl_name"]), type="primary")
 
 def render_listing_ui():
     is_ajio, is_meesho, is_universal = (marketplace == "Ajio"), (marketplace == "Meesho"), (marketplace == "Universal")
@@ -282,86 +291,146 @@ def render_listing_ui():
     if st.button("🚀 Perfect Listing File Generate Karein", type="primary", key="pl_generate"):
         manual_list = [s.strip() for s in manual_skus.split('\n') if s.strip()] if not is_ajio else []
         has_master_excel = (is_universal and master_excel is not None)
-        if not tpl_file: st.error("Kripya Marketplace Template Excel file upload karein!")
-        elif not pl_folders and not manual_list and not has_master_excel: st.error("Kripya Product ZIP file (ya Universal me Master Product Excel) upload karein!")
+        if not tpl_file:
+            st.error("Kripya Marketplace Template Excel file upload karein!")
+        elif not pl_folders and not manual_list and not has_master_excel:
+            st.error("Kripya Product ZIP file (ya Universal me Master Product Excel) upload karein!")
         else:
             sizes_list = [s.strip() for s in sizes_input.split(',') if s.strip()]
-            try:
-                tpl_file.seek(0)
-                size_chart_measurements = extract_all_size_charts_universal(pl_size_charts) if pl_size_charts else {}
-                if is_ajio:
-                    ctx = {'folders': pl_folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'td': int(default_td), 'live_links_cache': {}, 'size_chart_urls': {}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'vision_results': st.session_state['pl_vision_results'], 'upload_failures': []}
-                    with st.spinner("🤖 AI Vision + White-Balance Pixel Check chal raha hai..."):
-                        for fld in pl_folders:
+            st.session_state.pop("pl_last_result", None)
+            with st.status(f"🚀 {marketplace} Listing File Generate Ho Rahi Hai...", expanded=True) as run_status:
+                try:
+                    tpl_file.seek(0)
+                    st.write("📐 **Step 1/4:** Size charts aur input files analyze ho rahe hain...")
+                    size_chart_measurements = extract_all_size_charts_universal(pl_size_charts) if pl_size_charts else {}
+
+                    if is_ajio:
+                        ctx = {'folders': pl_folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'td': int(default_td), 'live_links_cache': {}, 'size_chart_urls': {}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'vision_results': st.session_state['pl_vision_results'], 'upload_failures': []}
+                        st.write("🤖 **Step 2/4:** AI Vision + White-Balance Pixel Check chal raha hai...")
+                        ajio_pbar = st.progress(0.0)
+                        ajio_disabled = set()
+                        for idx_f, fld in enumerate(pl_folders):
                             base_sku = pl_clean_sku_name(fld)
                             if base_sku not in ctx['vision_results'] and pl_zip_images.get(fld):
-                                v_res, provider = pl_multi_ai_vision_detect(pl_zip_images[fld][0][1], pl_zip_images[fld][0][0], folder_hint=fld, all_img_tuples=pl_zip_images[fld])
+                                v_res, provider = pl_multi_ai_vision_detect(pl_zip_images[fld][0][1], pl_zip_images[fld][0][0], folder_hint=fld, all_img_tuples=pl_zip_images[fld], disabled_providers=ajio_disabled)
                                 if v_res: v_res['ai_source'] = provider; ctx['vision_results'][base_sku] = v_res
-                    if auto_cdn and (pl_zip_images or pl_size_charts):
-                        with st.spinner("⚡ Images ko ImgBB CDN par high-speed parallel upload kiya ja raha hai (10-Key Auto-Rotation)..."):
-                            batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache)
-                    out_bytes, preview_data, total_added, target_sheet = pl_run_perfect_ajio_listing(tpl_file, pl_zip_images, size_chart_measurements, ctx)
-                    st.success(f"🎉 Listing complete! Total **{total_added}** variants add hue (`{target_sheet}`).")
-                    if preview_data: st.dataframe(preview_data, use_container_width=True)
-                    base_name, ext = os.path.splitext(tpl_file.name)
-                    out_ext = ext if ext.lower() in ['.xlsm', '.xlsx'] else '.xlsx'
-                    out_name = f"{base_name}_PERFECT_LISTED{out_ext}"
-                    st.download_button("📥 Download Filled Marketplace File", data=out_bytes, file_name=out_name, mime=_mime_for(out_name), type="primary")
-                    if ctx.get('upload_failures'):
-                        show_upload_issue_popup(ctx['upload_failures'], out_bytes, out_name)
-                else:
-                    folders = pl_folders if pl_folders else manual_list
-                    valid_keys = {clean_sku_name(f) for f in folders}
-                    vr = {k: v for k, v in st.session_state.get('vision_results', {}).items() if k in valid_keys}
-                    missing = {f: pl_zip_images[f] for f in pl_folders if clean_sku_name(f) not in vr and pl_zip_images.get(f)}
-                    if missing:
-                        with st.spinner("🤖 AI Vision + White-Balance Pixel Check scan ho raha hai..."):
+                            ajio_pbar.progress((idx_f + 1) / max(len(pl_folders), 1))
+                        ajio_pbar.empty()
+
+                        if auto_cdn and (pl_zip_images or pl_size_charts):
+                            st.write("⚡ **Step 3/4:** Images ko ImgBB CDN par upload kiya ja raha hai...")
+                            cdn_status = st.empty()
+                            cdn_pbar = st.progress(0.0)
+                            batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache, pbar=cdn_pbar, status_box=cdn_status)
+                            cdn_pbar.empty(); cdn_status.empty()
+                        else:
+                            st.write("⏭️ **Step 3/4:** ImgBB CDN upload skipped.")
+
+                        st.write("📝 **Step 4/4:** Ajio template fill aur verify ho raha hai...")
+                        out_bytes, preview_data, total_added, target_sheet = pl_run_perfect_ajio_listing(tpl_file, pl_zip_images, size_chart_measurements, ctx)
+                        if not out_bytes:
+                            run_status.update(label="❌ Listing file generate nahi ho saki", state="error")
+                            st.error("Ajio template se output generate nahi hua. Kripya template format check karein.")
+                        else:
+                            base_name, ext = os.path.splitext(tpl_file.name)
+                            out_ext = ext if ext.lower() in ['.xlsm', '.xlsx'] else '.xlsx'
+                            out_name = f"{base_name}_PERFECT_LISTED{out_ext}"
+                            st.session_state["pl_last_result"] = {
+                                "marketplace": marketplace,
+                                "out": out_bytes,
+                                "dl_name": out_name,
+                                "preview": preview_data,
+                                "msg": f"🎉 Listing complete! Total **{total_added}** variants add hue (`{target_sheet}`).",
+                                "upload_failures": ctx.get("upload_failures", []),
+                            }
+                            run_status.update(label=f"✅ Ajio Listing Ready ({total_added} variants)", state="complete", expanded=False)
+                    else:
+                        folders = pl_folders if pl_folders else manual_list
+                        valid_keys = {clean_sku_name(f) for f in folders}
+                        vr = {k: v for k, v in st.session_state.get('pl_vision_results', {}).items() if k in valid_keys}
+                        missing = {f: pl_zip_images[f] for f in pl_folders if clean_sku_name(f) not in vr and pl_zip_images.get(f)}
+                        if missing:
+                            st.write(f"🤖 **Step 2/4:** AI Vision + Pixel Check ({len(missing)} SKUs)...")
                             new_res, failed = run_vision_detection(missing)
                             vr.update(new_res)
-                    st.session_state['vision_results'] = vr
-
-                    ctx = {'folders': folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'dropbox': dropbox_url.strip(), 'live_links_cache': {}, 'size_chart_urls': {}, 'folder_images_count': {f: (len(pl_zip_images[f]) if f in pl_zip_images else 4) for f in folders}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'quantity': int(sc_quantity), 'selling_price': str(sc_selling_price).strip(), 'sc_ship_template': str(sc_ship_template).strip(), 'meesho_return_price': str(meesho_return_price).strip(), 'meesho_gst': int(meesho_gst), 'mp_gst': int(mp_gst), 'td': int(default_td), 'default_category': None, 'vision_results': vr, 'upload_failures': [], 'master_excel_file': master_excel}
-
-                    if auto_cdn and (pl_zip_images or pl_size_charts):
-                        with st.spinner("⚡ ZIP folders ki images ko ImgBB API ke thru high-speed parallel upload kiya ja raha hai (10-Key Auto-Rotation)..."):
-                            batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache)
-
-                    out, preview, added = None, [], 0
-                    if marketplace == "Amazon - Vendor Central":
-                        out, preview, added = run_vendor_central(tpl_file, ctx)
-                        st.success(f"🎉 Amazon Vendor Central template filled! Total {added} variants.")
-                    elif marketplace == "Amazon - Seller Central":
-                        out, preview, added = run_seller_central(tpl_file, ctx)
-                        st.success(f"🎉 Amazon Seller Central template (`Template` sheet) filled! Total {added} rows.")
-                    elif marketplace == "Meesho":
-                        out, preview, added, m_sheet = run_meesho(tpl_file, ctx, pl_size_charts)
-                        st.success(f"🎉 Meesho template (`{m_sheet}`) filled! Total **{added}** variants add hue.")
-                    elif marketplace == "Myntra":
-                        out, preview, added, m_sheet = run_myntra(tpl_file, ctx)
-                        st.success(f"🎉 Myntra template (`{m_sheet}`) filled! Total **{added}** variants add hue.")
-                    elif is_universal:
-                        with st.spinner("🤖 Universal AI Engine template headers aur dropdowns read karke file fill kar raha hai..."):
-                            out, preview, added, u_sheet = run_universal(tpl_file, ctx)
-                        st.success(f"🎉 Universal AI template (`{u_sheet}`) filled! Total **{added}** variants add hue.")
-                    else:
-                        out, preview, added = run_generic_marketplace(tpl_file, ctx, marketplace)
-                        st.success(f"🎉 {marketplace} template filled! Total {added} variants.")
-
-                    if out:
-                        if preview: st.dataframe(preview, use_container_width=True)
-                        base_name, ext = os.path.splitext(tpl_file.name)
-                        if isinstance(out, (bytes, bytearray)) and out[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
-                            out_ext = '.xls'
                         else:
-                            out_ext = ext if ext.lower() in ['.xlsm', '.xlsx'] else '.xlsx'
-                        dl_name = f"{base_name}_FILLED{out_ext}"
-                        st.download_button("📥 Download Filled File", data=out, file_name=dl_name, mime=_mime_for(dl_name), type="primary")
-                        if ctx.get('upload_failures'):
-                            show_upload_issue_popup(ctx['upload_failures'], out, dl_name)
-            except ValueError as ve: st.error(str(ve))
-            except Exception as e:
-                st.error(f"Error: {e}")
-                with st.expander("Technical details"): st.code(traceback.format_exc())
+                            st.write("🤖 **Step 2/4:** Cached AI Vision results use ho rahe hain.")
+                        st.session_state['pl_vision_results'] = vr
+
+                        ctx = {'folders': folders, 'sizes': sizes_list, 'brand': brand_name.strip(), 'mrp': mrp_value.strip(), 'mfg': mfg_address.strip(), 'hsn': hsn_code.strip(), 'keywords': custom_keywords.strip(), 'dropbox': dropbox_url.strip(), 'live_links_cache': {}, 'size_chart_urls': {}, 'folder_images_count': {f: (len(pl_zip_images[f]) if f in pl_zip_images else 4) for f in folders}, 'size_chart_cdn_url': None, 'zip_images_data': pl_zip_images, 'size_chart_measurements': size_chart_measurements, 'quantity': int(sc_quantity), 'selling_price': str(sc_selling_price).strip(), 'sc_ship_template': str(sc_ship_template).strip(), 'meesho_return_price': str(meesho_return_price).strip(), 'meesho_gst': int(meesho_gst), 'mp_gst': int(mp_gst), 'td': int(default_td), 'default_category': None, 'vision_results': vr, 'upload_failures': [], 'master_excel_file': master_excel}
+
+                        if auto_cdn and (pl_zip_images or pl_size_charts):
+                            st.write("⚡ **Step 3/4:** Images ko ImgBB CDN par upload kiya ja raha hai...")
+                            cdn_status = st.empty()
+                            cdn_pbar = st.progress(0.0)
+                            batch_upload_listing_images(pl_zip_images, pl_size_charts, ctx, img_cache, pbar=cdn_pbar, status_box=cdn_status)
+                            cdn_pbar.empty(); cdn_status.empty()
+                        else:
+                            st.write("⏭️ **Step 3/4:** ImgBB CDN upload skipped.")
+
+                        st.write(f"📝 **Step 4/4:** {marketplace} template headers aur dropdowns fill ho rahe hain...")
+                        out, preview, added, success_msg = None, [], 0, ""
+                        if marketplace == "Amazon - Vendor Central":
+                            out, preview, added = run_vendor_central(tpl_file, ctx)
+                            success_msg = f"🎉 Amazon Vendor Central template filled! Total **{added}** variants."
+                        elif marketplace == "Amazon - Seller Central":
+                            out, preview, added = run_seller_central(tpl_file, ctx)
+                            success_msg = f"🎉 Amazon Seller Central template (`Template` sheet) filled! Total **{added}** rows."
+                        elif marketplace == "Meesho":
+                            out, preview, added, m_sheet = run_meesho(tpl_file, ctx, pl_size_charts)
+                            success_msg = f"🎉 Meesho template (`{m_sheet}`) filled! Total **{added}** variants add hue."
+                        elif marketplace == "Myntra":
+                            out, preview, added, m_sheet = run_myntra(tpl_file, ctx)
+                            success_msg = f"🎉 Myntra template (`{m_sheet}`) filled! Total **{added}** variants add hue."
+                        elif is_universal:
+                            out, preview, added, u_sheet = run_universal(tpl_file, ctx)
+                            success_msg = f"🎉 Universal AI template (`{u_sheet}`) filled! Total **{added}** variants add hue."
+                        else:
+                            out, preview, added = run_generic_marketplace(tpl_file, ctx, marketplace)
+                            success_msg = f"🎉 {marketplace} template filled! Total **{added}** variants."
+
+                        if not out:
+                            run_status.update(label=f"❌ {marketplace} output generate nahi hua", state="error")
+                            st.error(f"⚠️ {marketplace} template se koi output file generate nahi hui (0 variants). Kripya template sheet aur ZIP folders check karein.")
+                        else:
+                            base_name, ext = os.path.splitext(tpl_file.name)
+                            if isinstance(out, (bytes, bytearray)) and out[:8] == b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1':
+                                out_ext = '.xls'
+                            else:
+                                out_ext = ext if ext.lower() in ['.xlsm', '.xlsx'] else '.xlsx'
+                            dl_name = f"{base_name}_FILLED{out_ext}"
+                            st.session_state["pl_last_result"] = {
+                                "marketplace": marketplace,
+                                "out": out,
+                                "dl_name": dl_name,
+                                "preview": preview,
+                                "msg": success_msg,
+                                "upload_failures": ctx.get("upload_failures", []),
+                            }
+                            run_status.update(label=f"✅ {marketplace} Listing Ready ({added} variants)", state="complete", expanded=False)
+                except ValueError as ve:
+                    run_status.update(label="❌ Validation Error", state="error")
+                    st.error(str(ve))
+                except Exception as e:
+                    run_status.update(label="❌ Unexpected Error", state="error")
+                    st.error(f"Error: {e}")
+                    with st.expander("Technical details"): st.code(traceback.format_exc())
+
+    pl_res = st.session_state.get("pl_last_result")
+    if pl_res and pl_res.get("marketplace") == marketplace and pl_res.get("out"):
+        st.success(pl_res["msg"])
+        if pl_res.get("preview"):
+            st.dataframe(pl_res["preview"], use_container_width=True)
+        st.download_button(
+            "📥 Download Filled Marketplace File",
+            data=pl_res["out"],
+            file_name=pl_res["dl_name"],
+            mime=_mime_for(pl_res["dl_name"]),
+            type="primary",
+            key="pl_dl_btn"
+        )
+        if pl_res.get("upload_failures"):
+            show_upload_issue_popup(pl_res["upload_failures"], pl_res["out"], pl_res["dl_name"])
 
 if CONVERT_MODE:
     render_convert_ui()

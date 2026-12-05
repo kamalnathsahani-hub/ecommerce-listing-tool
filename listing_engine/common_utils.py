@@ -1239,7 +1239,7 @@ def pl_call_gemini_api(prompt, image_bytes, img_name):
         "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1500, "responseMimeType": "application/json"},
     }
     try:
-        res = requests.post(url, params={"key": gem_key}, json=payload, timeout=(10, 60))
+        res = requests.post(url, params={"key": gem_key}, json=payload, timeout=(8, 25))
         if not res.ok:
             _record_api_error("Gemini", _response_error(res)); return None
         candidates = res.json().get("candidates") or []
@@ -1262,7 +1262,7 @@ def pl_call_nvidia_api(prompt, image_bytes, img_name):
         {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}
     ]}], "temperature": 0.1, "max_tokens": 1500, "stream": False, "chat_template_kwargs": {"enable_thinking": False}}
     try:
-        res = requests.post("https://integrate.api.nvidia.com/v1/chat/completions", headers={"Authorization": f"Bearer {nv_key}", "Content-Type": "application/json"}, json=payload, timeout=(10, 90))
+        res = requests.post("https://integrate.api.nvidia.com/v1/chat/completions", headers={"Authorization": f"Bearer {nv_key}", "Content-Type": "application/json"}, json=payload, timeout=(8, 25))
         if not res.ok:
             _record_api_error("NVIDIA", _response_error(res)); return None
         choices = res.json().get("choices") or []
@@ -1285,7 +1285,7 @@ def pl_call_groq_api(prompt, image_bytes, img_name):
         {"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}
     ]}], "temperature": 0.1, "max_completion_tokens": 1500, "response_format": {"type": "json_object"}}
     try:
-        res = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {gq_key}", "Content-Type": "application/json"}, json=payload, timeout=(10, 60))
+        res = requests.post("https://api.groq.com/openai/v1/chat/completions", headers={"Authorization": f"Bearer {gq_key}", "Content-Type": "application/json"}, json=payload, timeout=(8, 25))
         if not res.ok:
             _record_api_error("Groq", _response_error(res)); return None
         choices = res.json().get("choices") or []
@@ -1300,14 +1300,21 @@ def pl_call_groq_api(prompt, image_bytes, img_name):
     return None
 
 
-def multi_ai_vision_detect(image_bytes, img_name, folder_hint="", all_img_tuples=None):
+def multi_ai_vision_detect(image_bytes, img_name, folder_hint="", all_img_tuples=None, disabled_providers=None):
     prompt = get_vision_prompt(folder_hint)
     px_src = all_img_tuples if all_img_tuples else image_bytes
+    errs = get_api_errors()
     for fn, p in [(pl_call_gemini_api, "Gemini"), (pl_call_nvidia_api, "NVIDIA"), (pl_call_groq_api, "Groq")]:
+        if disabled_providers is not None and p in disabled_providers:
+            continue
         res = fn(prompt, image_bytes, img_name)
         if res and isinstance(res, dict) and (res.get('category') or res.get('color')):
             res['color'] = canonicalize_ai_color(res.get('color'), folder_name=folder_hint, image_bytes=px_src)
             return res, p
+        if disabled_providers is not None and p in errs:
+            err_msg = errs[p]
+            if any(code in err_msg for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 429")):
+                disabled_providers.add(p)
     return {'color': detect_color(folder_hint, image_bytes=px_src)}, "Pixel/Folder-Fallback"
 
 def canonicalize_ai_category(cat_str):
@@ -1328,13 +1335,14 @@ def run_vision_detection(zip_images_data):
     results, failed = {}, []
     folders = [f for f in zip_images_data.keys() if zip_images_data.get(f)]
     if not folders: return results, failed
+    disabled_providers = set()
     progress, status = st.progress(0.0), st.empty()
     for i, fld in enumerate(folders):
         cs = clean_sku_name(fld)
         img_tuples = zip_images_data[fld]
         img_name, img_bytes = img_tuples[0]
         status.info(f"🤖 AI analyzing garment image & attributes: **{cs}** ({i+1}/{len(folders)})...")
-        data, provider = multi_ai_vision_detect(img_bytes, img_name, folder_hint=fld, all_img_tuples=img_tuples)
+        data, provider = multi_ai_vision_detect(img_bytes, img_name, folder_hint=fld, all_img_tuples=img_tuples, disabled_providers=disabled_providers)
         if data and data.get('category'):
             cat = canonicalize_ai_category(data.get('category'))
             col = canonicalize_ai_color(data.get('color'), folder_name=fld, image_bytes=img_tuples)

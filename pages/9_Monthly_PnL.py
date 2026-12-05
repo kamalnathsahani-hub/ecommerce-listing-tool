@@ -20,10 +20,25 @@ ledger_file = c1.file_uploader("1) AJIO Vendor Ledger (.xlsx)", type=["xlsx"])
 order_files = c2.file_uploader("2) Order export (.csv) - ek ya zyada", type=["csv"], accept_multiple_files=True)
 
 if ledger_file and order_files:
-    try:
-        ledger = read_ledger(ledger_file)
-        orders = read_orders(order_files)
-        P = prepare(ledger, orders)
+    st.info(f"📁 Ledger: **{ledger_file.name}** | Orders: **{len(order_files)}** CSV file(s) ready.")
+    if st.button("📈 Generate Monthly P&L Report", type="primary", use_container_width=True):
+        try:
+            with st.status("📈 Monthly P&L calculate ho raha hai...", expanded=True) as status:
+                st.write("1/3 Ledger aur Order CSV read ho rahe hain...")
+                ledger = read_ledger(ledger_file)
+                orders = read_orders(order_files)
+                st.write("2/3 Orders, Returns aur Pending Payments reconcile ho rahe hain...")
+                P = prepare(ledger, orders)
+                st.write("3/3 Multi-sheet Excel workbook ban raha hai...")
+                data = build_workbook(ledger, orders)
+                status.update(label="✅ Monthly P&L Ready!", state="complete", expanded=False)
+            st.session_state["pnl_last_result"] = {"P": P, "data": data}
+        except Exception as e:
+            st.error(f"Error: {e}")
+
+    pnl_res = st.session_state.get("pnl_last_result")
+    if pnl_res:
+        P, data = pnl_res["P"], pnl_res["data"]
         L, inv, O = P["L"], P["inv"], P["O"]
 
         # ---- on-screen quick view (Excel me same numbers formulas se aate hain)
@@ -52,13 +67,11 @@ if ledger_file and order_files:
             st.dataframe(sku[sku["lines"] >= 10].sort_values("ret_pct", ascending=False).head(20)[list(cols)]
                          .rename(columns=cols).style.format(fmt), use_container_width=True)
 
-        with st.spinner("Workbook ban raha hai..."):
-            data = build_workbook(ledger, orders)
         st.download_button("⬇️ Download Monthly P&L Workbook", data,
                            file_name="Monthly_PnL.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                           type="primary")
         st.caption("Workbook me sheets: Monthly_PnL, Action_Plan, Order_Summary, Order_Settlement, SKU_Analysis, Pending_Payments. Excel me kholte hi formulas calculate ho jayenge. 'Other operating expenses' ki yellow row me apne kharche bharo.")
-    except Exception as e:
-        st.error(f"Error: {e}")
 else:
+    st.session_state.pop("pnl_last_result", None)
     st.info("Dono files upload karo.")

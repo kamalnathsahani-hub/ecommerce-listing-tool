@@ -947,18 +947,34 @@ if uploaded_files:
             st.stop()
 
     # --- BUILD REPORTS ---
-    ad_perf_df = build_ad_performance_df(df, ads_df)
-    month_tag = detect_month_tag(df)
-    excel_bytes, ordered_mps = build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate)
+    if st.button("🧾 Run Payment & Ad Reconciliation", type="primary", use_container_width=True):
+        with st.status("🧾 Payment & Ad Reconciliation chal raha hai...", expanded=True) as status:
+            ad_perf_df = build_ad_performance_df(df, ads_df)
+            month_tag = detect_month_tag(df)
+            excel_bytes, ordered_mps = build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate)
+            status.update(label="✅ Master Reco & Ad Report Ready!", state="complete", expanded=False)
+            st.session_state["reco_v4_result"] = {
+                "ad_perf_df": ad_perf_df,
+                "month_tag": month_tag,
+                "excel_bytes": excel_bytes,
+                "ordered_mps": ordered_mps,
+            }
 
-    st.success(f"✅ Master Workbook Ready! ({len(ordered_mps)} Channel RECO Tabs + Ad Performance Report + Consolidated Summary)")
-    st.download_button(
-        label=f"⬇️ Download Master Reco Excel (Marketplace_Payment_Ad_Reco_{month_tag}.xlsx)",
-        data=excel_bytes,
-        file_name=f"Marketplace_Payment_Ad_Reco_{month_tag}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary"
-    )
+    v4_res = st.session_state.get("reco_v4_result")
+    if v4_res:
+        ad_perf_df = v4_res["ad_perf_df"]
+        month_tag = v4_res["month_tag"]
+        excel_bytes = v4_res["excel_bytes"]
+        ordered_mps = v4_res["ordered_mps"]
+
+        st.success(f"✅ Master Workbook Ready! ({len(ordered_mps)} Channel RECO Tabs + Ad Performance Report + Consolidated Summary)")
+        st.download_button(
+            label=f"⬇️ Download Master Reco Excel (Marketplace_Payment_Ad_Reco_{month_tag}.xlsx)",
+            data=excel_bytes,
+            file_name=f"Marketplace_Payment_Ad_Reco_{month_tag}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary"
+        )
 
     st.subheader("1. Product-Wise Ad Performance & Action Report")
     st.dataframe(

@@ -69,15 +69,41 @@ uploaded = st.file_uploader(
 )
 
 if uploaded:
-    for up in uploaded:
-        st.divider()
-        st.subheader(up.name)
-        try:
-            new_bytes, rep = unlock_workbook(up.getvalue())
-        except Exception as e:  # noqa: BLE001
-            st.error(str(e))
-            continue
+    st.info(f"📁 **{len(uploaded)}** file(s) ready hain. Unlock karne ke liye niche button dabayein.")
+    if st.button("🔓 Unlock Uploaded File(s)", type="primary", use_container_width=True):
+        results = []
+        with st.status("🔓 Excel files unlock ho rahi hain...", expanded=True) as status:
+            for up in uploaded:
+                try:
+                    new_bytes, rep = unlock_workbook(up.getvalue())
+                    base, ext = up.name.rsplit(".", 1)
+                    mime = (
+                        "application/vnd.ms-excel.sheet.macroEnabled.12"
+                        if ext.lower() == "xlsm"
+                        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    )
+                    results.append({
+                        "name": up.name,
+                        "out_name": f"{base}_unlocked.{ext}",
+                        "bytes": new_bytes,
+                        "rep": rep,
+                        "mime": mime,
+                        "error": None,
+                    })
+                    st.write(f"✅ {up.name} processed")
+                except Exception as e:  # noqa: BLE001
+                    results.append({"name": up.name, "error": str(e)})
+                    st.write(f"❌ {up.name}: {e}")
+            status.update(label="✅ Unlocking Complete!", state="complete", expanded=False)
+        st.session_state["unlock_ajio_results"] = results
 
+    for item in st.session_state.get("unlock_ajio_results", []):
+        st.divider()
+        st.subheader(item["name"])
+        if item.get("error"):
+            st.error(item["error"])
+            continue
+        rep = item["rep"]
         if not rep["sheets_unlocked"] and not rep["workbook_structure_unlocked"]:
             st.info("Is file me koi protection nahi mili. File pehle se unlocked hai.")
         else:
@@ -85,19 +111,14 @@ if uploaded:
                 f"Unlock ho gaya: {len(rep['sheets_unlocked'])} sheet(s) ki protection hata di"
                 + (", workbook structure lock bhi hata diya." if rep["workbook_structure_unlocked"] else ".")
             )
-
-        base, ext = up.name.rsplit(".", 1)
-        mime = (
-            "application/vnd.ms-excel.sheet.macroEnabled.12"
-            if ext.lower() == "xlsm"
-            else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
         st.download_button(
             "⬇️ Unlocked file download karo",
-            data=new_bytes,
-            file_name=f"{base}_unlocked.{ext}",
-            mime=mime,
-            key=f"dl_{up.name}",
+            data=item["bytes"],
+            file_name=item["out_name"],
+            mime=item["mime"],
+            key=f"dl_{item['name']}",
+            type="primary",
         )
 else:
+    st.session_state.pop("unlock_ajio_results", None)
     st.caption("Ek ya zyada files ek saath upload kar sakte ho.")

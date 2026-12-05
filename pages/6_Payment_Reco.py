@@ -1008,28 +1008,45 @@ def build_master_workbook(df, month_tag):
     return out_buf.getvalue(), ordered_mps
 
 if uploaded_files:
-    all_norms = []
-    detected_types = []
-    for f_obj in uploaded_files:
-        for tbl_name, raw_tbl in read_raw_tables(f_obj):
-            norm_tbl = detect_and_normalize(raw_tbl, tbl_name)
-            all_norms.append(norm_tbl)
-            detected_types.append(f"{tbl_name} → **{norm_tbl['Source_Format'].iloc[0]}** ({len(norm_tbl):,} rows)")
+    st.info(f"📁 **{len(uploaded_files)}** file(s) uploaded. Reconciliation run karne ke liye niche button dabayein.")
+    if st.button("🧾 Run Payment Reconciliation", type="primary", use_container_width=True):
+        with st.status("🧾 Payment Reconciliation chal raha hai...", expanded=True) as status:
+            all_norms = []
+            detected_types = []
+            for f_obj in uploaded_files:
+                for tbl_name, raw_tbl in read_raw_tables(f_obj):
+                    norm_tbl = detect_and_normalize(raw_tbl, tbl_name)
+                    all_norms.append(norm_tbl)
+                    detected_types.append(f"{tbl_name} → **{norm_tbl['Source_Format'].iloc[0]}** ({len(norm_tbl):,} rows)")
 
-    df = pd.concat(all_norms, ignore_index=True)
-    st.caption("Detected Files: " + " | ".join(detected_types))
+            df = pd.concat(all_norms, ignore_index=True)
+            st.write("Detected Files: " + " | ".join(detected_types))
+            month_tag = detect_month_tag(df)
+            excel_bytes, ordered_mps = build_master_workbook(df, month_tag)
+            status.update(label="✅ Master Payment Reco Ready!", state="complete", expanded=False)
+            st.session_state["reco_v3_result"] = {
+                "df": df,
+                "detected_types": detected_types,
+                "month_tag": month_tag,
+                "excel_bytes": excel_bytes,
+                "ordered_mps": ordered_mps,
+            }
 
-    month_tag = detect_month_tag(df)
-    excel_bytes, ordered_mps = build_master_workbook(df, month_tag)
-
-    st.success(f"✅ Universal Master Workbook Ready! ({len(ordered_mps)} Channel RECO Tabs + 5 Action Reports in 1 Excel)")
-    st.download_button(
-        label=f"⬇️ Download Master Payment Reco Excel (Marketplace_Payment_Reco_Master_{month_tag}.xlsx)",
-        data=excel_bytes,
-        file_name=f"Marketplace_Payment_Reco_Master_{month_tag}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary"
-    )
+    reco_res = st.session_state.get("reco_v3_result")
+    if reco_res:
+        df = reco_res["df"]
+        month_tag = reco_res["month_tag"]
+        excel_bytes = reco_res["excel_bytes"]
+        ordered_mps = reco_res["ordered_mps"]
+        st.caption("Detected Files: " + " | ".join(reco_res["detected_types"]))
+        st.success(f"✅ Universal Master Workbook Ready! ({len(ordered_mps)} Channel RECO Tabs + 5 Action Reports in 1 Excel)")
+        st.download_button(
+            label=f"⬇️ Download Master Payment Reco Excel (Marketplace_Payment_Reco_Master_{month_tag}.xlsx)",
+            data=excel_bytes,
+            file_name=f"Marketplace_Payment_Reco_Master_{month_tag}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary"
+        )
 
     summary_rows = []
     for mp in ordered_mps:

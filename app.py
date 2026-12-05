@@ -4,38 +4,57 @@ import re
 
 st.set_page_config(page_title="E-commerce Multi-Tool Dashboard", page_icon="🛍️", layout="wide")
 
-st.title("🛍️ E-commerce Multi-Tool Dashboard")
-st.write("Apna manpasand tool select karein:")
+st.markdown("""
+<style>
+    .hero-box {
+        padding: 1.4rem 1.8rem;
+        border-radius: 14px;
+        background: linear-gradient(135deg, #1B365D 0%, #2B6CB0 100%);
+        color: white;
+        margin-bottom: 1.2rem;
+    }
+    .hero-box h1 { margin: 0; font-size: 2rem; color: white; }
+    .hero-box p { margin: 0.4rem 0 0 0; opacity: 0.92; font-size: 1rem; }
+</style>
+<div class="hero-box">
+    <h1>🛍️ E-commerce Multi-Tool Dashboard</h1>
+    <p>Listing Automation • Pricing & TP • AJIO Unlock • Inventory ATP • Daily Sale • Payment Reco • Monthly P&L</p>
+</div>
+""", unsafe_allow_html=True)
 
 # Optional: Har tool ke liye custom icon aur description (Naya tool add karne par yahan add kar sakte hain, nahi toh default dikhega)
 TOOL_DETAILS = {
     "1_Listing_Tool.py": {
         "icon": "📋",
-        "desc": "Multi-marketplace auto listing generator (Ajio, Amazon VC/SC, Flipkart, Meesho, Myntra)."
+        "desc": "Multi-marketplace auto listing generator (Ajio, Amazon VC/SC, Flipkart, Meesho, Myntra, Universal)."
     },
     "2_Pricing_Calculator.py": {
         "icon": "💰",
-        "desc": "Calculate marketplace fees, margins, and selling prices."
+        "desc": "Calculate marketplace fees, margins, and Amazon TP / selling prices."
     },
     "3_Unlock_AJIO_File.py": {
         "icon": "🔓",
-        "desc": "Unlock and process protected AJIO sheets quickly."
+        "desc": "Unlock and process protected AJIO Excel sheets without losing formulas or dropdowns."
     },
     "4_Inventory_Updater.py": {
         "icon": "📦",
-        "desc": "Bulk update stock and inventory across portals."
+        "desc": "Bulk update Shopify stock & ATP inventory with unmapped SKU highlighting."
     },
     "5_Daily_Sale_Report.py": {
         "icon": "📊",
-        "desc": "Generate and analyze daily marketplace sales reports."
+        "desc": "Generate Unicommerce/OMS daily sales, Ads priority & liquidation reports."
     },
     "6_Payment_Reco.py": {
         "icon": "🧾",
-        "desc": "Reconcile marketplace settlements and payment payouts."
+        "desc": "Reconcile marketplace settlements, returns, and payment payouts (v3.0)."
+    },
+    "8_Payment_Reco_Trial.py": {
+        "icon": "📑",
+        "desc": "Universal Payment + PLA/PCA Ad Reconciliation & Purchase GST (DN) engine (v4.1)."
     },
     "9_Monthly_PnL.py": {
         "icon": "📈",
-        "desc": "Track monthly profit & loss, expenses, and net margins."
+        "desc": "Track monthly profit & loss, returns, and pending payouts from AJIO ledger."
     }
 }
 

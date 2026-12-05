@@ -627,148 +627,150 @@ with tab1:
                 mrp_default_idx = (mrp_guess + 1) if any(k in str(cols[mrp_guess]).lower() for k in ["mrp", "list"]) else 0
                 mrp_col = st.selectbox("MRP Column", mrp_options, index=mrp_default_idx)
 
-            processed_rows = []
-            for idx, r in raw_df.iterrows():
-                asin_v = str(r[asin_col]).strip() if pd.notna(r[asin_col]) else ""
-                sku_v = str(r[sku_col]).strip() if pd.notna(r[sku_col]) else ""
-                if not asin_v and not sku_v:
-                    continue
-                try:
-                    cost_v = float(r[cost_col])
-                except (ValueError, TypeError):
-                    continue
+            if st.button("🚀 Calculate Pricing & Generate Workbooks", type="primary", use_container_width=True):
+                with st.spinner("Pricing & Amazon TP workbooks calculate ho rahe hain..."):
+                    processed_rows = []
+                    for idx, r in raw_df.iterrows():
+                        asin_v = str(r[asin_col]).strip() if pd.notna(r[asin_col]) else ""
+                        sku_v = str(r[sku_col]).strip() if pd.notna(r[sku_col]) else ""
+                        if not asin_v and not sku_v:
+                            continue
+                        try:
+                            cost_v = float(r[cost_col])
+                        except (ValueError, TypeError):
+                            continue
 
-                if mrp_col == "(Fixed Default 4999)":
-                    mrp_v = 4999.0
-                else:
-                    try:
-                        mrp_v = float(r[mrp_col]) if pd.notna(r[mrp_col]) else 4999.0
-                    except (ValueError, TypeError):
-                        mrp_v = 4999.0
+                        if mrp_col == "(Fixed Default 4999)":
+                            mrp_v = 4999.0
+                        else:
+                            try:
+                                mrp_v = float(r[mrp_col]) if pd.notna(r[mrp_col]) else 4999.0
+                            except (ValueError, TypeError):
+                                mrp_v = 4999.0
 
-                best_res = find_best_asp(
-                    cost=cost_v,
-                    tax_r=tax_pct,
-                    slab_info=slab_params,
-                    ams_r=ams_pct,
-                    off_exp=office_exp,
-                    cons_r=consult_pct,
-                    deduct_c=deduct_consult,
-                    endings=allowed_endings,
-                    goal_pct=target_goal_pct
-                )
+                        best_res = find_best_asp(
+                            cost=cost_v,
+                            tax_r=tax_pct,
+                            slab_info=slab_params,
+                            ams_r=ams_pct,
+                            off_exp=office_exp,
+                            cons_r=consult_pct,
+                            deduct_c=deduct_consult,
+                            endings=allowed_endings,
+                            goal_pct=target_goal_pct
+                        )
 
-                processed_rows.append({
-                    "ASIN": asin_v,
-                    "SKU": sku_v,
-                    "MRP": mrp_v,
-                    "ASP (INPUT)": best_res["ASP"],
-                    "Product Cost (INPUT)": cost_v,
-                    "ASP without Tax": best_res["ASP without Tax"],
-                    "Margin": best_res["Margin"],
-                    "AMS": best_res["AMS"],
-                    "Tp With AMS": best_res["Tp With AMS"],
-                    "Final Cost (Amazon TP)": best_res["Final Cost (Amazon TP)"],
-                    "Profit Gross": best_res["Profit Gross"],
-                    "Profit Net": best_res["Profit Net"],
-                    "Office Expense": best_res["Office Expense"],
-                    "Final Profit": best_res["Final Profit"],
-                    "Consulting Charge": best_res["Consulting Charge"],
-                    "Final Profit after Consulting": best_res["Final Profit after Consulting"],
-                    "Margin %": best_res["Margin %"],
-                    "Margin >= 10%?": best_res["Status"]
-                })
+                        processed_rows.append({
+                            "ASIN": asin_v,
+                            "SKU": sku_v,
+                            "MRP": mrp_v,
+                            "ASP (INPUT)": best_res["ASP"],
+                            "Product Cost (INPUT)": cost_v,
+                            "ASP without Tax": best_res["ASP without Tax"],
+                            "Margin": best_res["Margin"],
+                            "AMS": best_res["AMS"],
+                            "Tp With AMS": best_res["Tp With AMS"],
+                            "Final Cost (Amazon TP)": best_res["Final Cost (Amazon TP)"],
+                            "Profit Gross": best_res["Profit Gross"],
+                            "Profit Net": best_res["Profit Net"],
+                            "Office Expense": best_res["Office Expense"],
+                            "Final Profit": best_res["Final Profit"],
+                            "Consulting Charge": best_res["Consulting Charge"],
+                            "Final Profit after Consulting": best_res["Final Profit after Consulting"],
+                            "Margin %": best_res["Margin %"],
+                            "Margin >= 10%?": best_res["Status"]
+                        })
 
-            if processed_rows:
-                res_df = pd.DataFrame(processed_rows)
-                st.subheader("📊 Preview Calculated Pricing & Amazon TP (Editable ASP)")
-                st.caption("💡 Tip: Agar aap kisi row ka `ASP (INPUT)` manually change karna chahein, to table me double-click karke badal sakte hain—sari calculations aur download files apne aap update ho jayengi!")
+                    if processed_rows:
+                        res_df = pd.DataFrame(processed_rows)
+                        st.subheader("📊 Preview Calculated Pricing & Amazon TP (Editable ASP)")
+                        st.caption("💡 Tip: Agar aap kisi row ka `ASP (INPUT)` manually change karna chahein, to table me double-click karke badal sakte hain—sari calculations aur download files apne aap update ho jayengi!")
 
-                edited_df = st.data_editor(
-                    res_df,
-                    column_config={
-                        "ASP (INPUT)": st.column_config.NumberColumn("ASP (INPUT) ✏️", min_value=1, max_value=50000, step=1),
-                        "Product Cost (INPUT)": st.column_config.NumberColumn("Product Cost (INPUT) ✏️", format="₹%.2f"),
-                        "Final Cost (Amazon TP)": st.column_config.NumberColumn("Final Cost (Amazon TP)", format="₹%.2f"),
-                        "Consulting Charge": st.column_config.NumberColumn("Consulting Charge", format="₹%.2f"),
-                        "Margin %": st.column_config.NumberColumn("Margin %", format="%.2f%%"),
-                    },
-                    disabled=[
-                        "ASIN", "SKU", "ASP without Tax", "Margin", "AMS", "Tp With AMS",
-                        "Final Cost (Amazon TP)", "Profit Gross", "Profit Net", "Office Expense",
-                        "Final Profit", "Consulting Charge", "Final Profit after Consulting",
-                        "Margin %", "Margin >= 10%?"
-                    ],
-                    use_container_width=True,
-                    hide_index=True
-                )
+                        edited_df = st.data_editor(
+                            res_df,
+                            column_config={
+                                "ASP (INPUT)": st.column_config.NumberColumn("ASP (INPUT) ✏️", min_value=1, max_value=50000, step=1),
+                                "Product Cost (INPUT)": st.column_config.NumberColumn("Product Cost (INPUT) ✏️", format="₹%.2f"),
+                                "Final Cost (Amazon TP)": st.column_config.NumberColumn("Final Cost (Amazon TP)", format="₹%.2f"),
+                                "Consulting Charge": st.column_config.NumberColumn("Consulting Charge", format="₹%.2f"),
+                                "Margin %": st.column_config.NumberColumn("Margin %", format="%.2f%%"),
+                            },
+                            disabled=[
+                                "ASIN", "SKU", "ASP without Tax", "Margin", "AMS", "Tp With AMS",
+                                "Final Cost (Amazon TP)", "Profit Gross", "Profit Net", "Office Expense",
+                                "Final Profit", "Consulting Charge", "Final Profit after Consulting",
+                                "Margin %", "Margin >= 10%?"
+                            ],
+                            use_container_width=True,
+                            hide_index=True
+                        )
 
-                final_rows = []
-                for idx, r in edited_df.iterrows():
-                    recalc = calculate_row_metrics(
-                        asp=float(r["ASP (INPUT)"]),
-                        cost=float(r["Product Cost (INPUT)"]),
-                        tax_r=tax_pct,
-                        slab_info=slab_params,
-                        ams_r=ams_pct,
-                        off_exp=office_exp,
-                        cons_r=consult_pct,
-                        deduct_c=deduct_consult,
-                        goal_pct=target_goal_pct
-                    )
-                    final_rows.append({
-                        "ASIN": r["ASIN"],
-                        "SKU": r["SKU"],
-                        "MRP": r["MRP"],
-                        "ASP (INPUT)": recalc["ASP"],
-                        "Product Cost (INPUT)": recalc["Product Cost"],
-                        "ASP without Tax": recalc["ASP without Tax"],
-                        "Margin": recalc["Margin"],
-                        "AMS": recalc["AMS"],
-                        "Tp With AMS": recalc["Tp With AMS"],
-                        "Final Cost (Amazon TP)": recalc["Final Cost (Amazon TP)"],
-                        "Profit Gross": recalc["Profit Gross"],
-                        "Profit Net": recalc["Profit Net"],
-                        "Office Expense": recalc["Office Expense"],
-                        "Final Profit": recalc["Final Profit"],
-                        "Consulting Charge": recalc["Consulting Charge"],
-                        "Final Profit after Consulting": recalc["Final Profit after Consulting"],
-                        "Margin %": recalc["Margin %"],
-                        "Margin >= 10%?": recalc["Status"]
-                    })
-                final_df = pd.DataFrame(final_rows)
+                        final_rows = []
+                        for idx, r in edited_df.iterrows():
+                            recalc = calculate_row_metrics(
+                                asp=float(r["ASP (INPUT)"]),
+                                cost=float(r["Product Cost (INPUT)"]),
+                                tax_r=tax_pct,
+                                slab_info=slab_params,
+                                ams_r=ams_pct,
+                                off_exp=office_exp,
+                                cons_r=consult_pct,
+                                deduct_c=deduct_consult,
+                                goal_pct=target_goal_pct
+                            )
+                            final_rows.append({
+                                "ASIN": r["ASIN"],
+                                "SKU": r["SKU"],
+                                "MRP": r["MRP"],
+                                "ASP (INPUT)": recalc["ASP"],
+                                "Product Cost (INPUT)": recalc["Product Cost"],
+                                "ASP without Tax": recalc["ASP without Tax"],
+                                "Margin": recalc["Margin"],
+                                "AMS": recalc["AMS"],
+                                "Tp With AMS": recalc["Tp With AMS"],
+                                "Final Cost (Amazon TP)": recalc["Final Cost (Amazon TP)"],
+                                "Profit Gross": recalc["Profit Gross"],
+                                "Profit Net": recalc["Profit Net"],
+                                "Office Expense": recalc["Office Expense"],
+                                "Final Profit": recalc["Final Profit"],
+                                "Consulting Charge": recalc["Consulting Charge"],
+                                "Final Profit after Consulting": recalc["Final Profit after Consulting"],
+                                "Margin %": recalc["Margin %"],
+                                "Margin >= 10%?": recalc["Status"]
+                            })
+                        final_df = pd.DataFrame(final_rows)
 
-                st.divider()
-                st.subheader("📥 Step 3: Download Both Workbooks")
-                dl_col1, dl_col2 = st.columns(2)
+                        st.divider()
+                        st.subheader("📥 Step 3: Download Both Workbooks")
+                        dl_col1, dl_col2 = st.columns(2)
 
-                calc_excel_bytes = generate_calculator_workbook(
-                    final_df, selected_brand, tax_pct, slab_params, ams_pct, office_exp, consult_pct, deduct_consult
-                )
+                        calc_excel_bytes = generate_calculator_workbook(
+                            final_df, selected_brand, tax_pct, slab_params, ams_pct, office_exp, consult_pct, deduct_consult
+                        )
                 
-                vendor_excel_bytes = generate_vendor_master_workbook(final_df, target_vendor_code, target_sc_vendor_str)
+                        vendor_excel_bytes = generate_vendor_master_workbook(final_df, target_vendor_code, target_sc_vendor_str)
 
-                row_count = len(final_df)
-                today_date = datetime.now().strftime("%d-%m")
+                        row_count = len(final_df)
+                        today_date = datetime.now().strftime("%d-%m")
 
-                with dl_col1:
-                    st.download_button(
-                        label=f"📊 Download {selected_brand} TP Calculator Workbook (With Live Formulas)",
-                        data=calc_excel_bytes,
-                        file_name=f"{selected_brand}_TP_Calculator_Bulk.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True
-                    )
-                with dl_col2:
-                    st.download_button(
-                        label=f"📦 Download {selected_brand} Vendor Cost & DF Attributes Template",
-                        data=vendor_excel_bytes,
-                        file_name=f"{selected_brand}_{row_count}_ASIN_Vendor_Cost_{today_date}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True
-                    )
-            else:
-                st.warning("⚠️ File me valid Product Cost ya ASIN/SKU nahi mila. Kripya column mapping check karein.")
+                        with dl_col1:
+                            st.download_button(
+                                label=f"📊 Download {selected_brand} TP Calculator Workbook (With Live Formulas)",
+                                data=calc_excel_bytes,
+                                file_name=f"{selected_brand}_TP_Calculator_Bulk.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True
+                            )
+                        with dl_col2:
+                            st.download_button(
+                                label=f"📦 Download {selected_brand} Vendor Cost & DF Attributes Template",
+                                data=vendor_excel_bytes,
+                                file_name=f"{selected_brand}_{row_count}_ASIN_Vendor_Cost_{today_date}.xlsx",
+                                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                use_container_width=True
+                            )
+                    else:
+                        st.warning("⚠️ File me valid Product Cost ya ASIN/SKU nahi mila. Kripya column mapping check karein.")
 
         except Exception as e:
             st.error(f"Error reading file: {e}")

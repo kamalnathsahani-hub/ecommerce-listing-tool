@@ -79,57 +79,57 @@ if inv_file and datatable_file:
                     unmatched_count = is_unmapped.sum()
                     total_count = len(inv_df)
 
-                    st.success(f"Processing complete! **{matched_count}** matched, **{unmatched_count}** unmapped (0 filled) out of {total_count} rows.")
-
-                    # --- PREVIEW WITH HIGHLIGHTING ---
-                    st.write("### Preview (Unmapped items Yellow color me highlight hain):")
-                    
                     preview_df = inv_df[['Handle', 'Option1 Value', 'Option2 Value', 'SKU', 'On hand (current)', 'On hand (new)']].copy()
-                    
-                    # Row highlight styling function
-                    def highlight_unmapped_rows(row):
+                    st.session_state["inv_upd_result"] = {
+                        "matched_count": matched_count,
+                        "unmatched_count": unmatched_count,
+                        "total_count": total_count,
+                        "preview_df": preview_df,
+                        "is_unmapped": is_unmapped,
+                        "csv_bytes": inv_df.to_csv(index=False).encode("utf-8"),
+                        "excel_bytes": None,
+                        "inv_df": inv_df,
+                    }
+                    excel_buffer = io.BytesIO()
+                    def style_excel_unmapped(row):
                         if is_unmapped.iloc[row.name]:
-                            return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
+                            return ['background-color: #FFF2CC'] * len(row)
                         return [''] * len(row)
-
-                    styled_preview = preview_df.head(50).style.apply(highlight_unmapped_rows, axis=1)
-                    st.dataframe(styled_preview, use_container_width=True)
-
-                    # --- DOWNLOAD BUTTONS ---
-                    st.write("### Download Options:")
-                    d_col1, d_col2 = st.columns(2)
-
-                    with d_col1:
-                        # 1. Standard CSV (Shopify upload ke liye jisme 0 fill hai)
-                        csv_buffer = io.StringIO()
-                        inv_df.to_csv(csv_buffer, index=False)
-                        st.download_button(
-                            label="📥 Download Updated CSV (For Shopify)",
-                            data=csv_buffer.getvalue().encode('utf-8'),
-                            file_name="inventory_export_updated.csv",
-                            mime="text/csv",
-                            use_container_width=True
-                        )
-
-                    with d_col2:
-                        # 2. Highlighted Excel File (Review karne ke liye jisme unmapped rows colored hongi)
-                        excel_buffer = io.BytesIO()
-                        
-                        def style_excel_unmapped(row):
-                            if is_unmapped.iloc[row.name]:
-                                return ['background-color: #FFF2CC'] * len(row)
-                            return [''] * len(row)
-
-                        styled_full = inv_df.style.apply(style_excel_unmapped, axis=1)
-                        styled_full.to_excel(excel_buffer, index=False, engine='openpyxl')
-                        
-                        st.download_button(
-                            label="📊 Download Highlighted Excel (.xlsx)",
-                            data=excel_buffer.getvalue(),
-                            file_name="inventory_export_highlighted.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            use_container_width=True
-                        )
+                    styled_full = inv_df.style.apply(style_excel_unmapped, axis=1)
+                    styled_full.to_excel(excel_buffer, index=False, engine='openpyxl')
+                    st.session_state["inv_upd_result"]["excel_bytes"] = excel_buffer.getvalue()
 
                 except Exception as e:
                     st.error(f"Error during processing: {str(e)}")
+
+        inv_res = st.session_state.get("inv_upd_result")
+        if inv_res:
+            st.success(f"Processing complete! **{inv_res['matched_count']}** matched, **{inv_res['unmatched_count']}** unmapped (0 filled) out of {inv_res['total_count']} rows.")
+            st.write("### Preview (Unmapped items Yellow color me highlight hain):")
+            _unmapped_flags = inv_res["is_unmapped"]
+            def highlight_unmapped_rows(row):
+                if _unmapped_flags.iloc[row.name]:
+                    return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
+                return [''] * len(row)
+            styled_preview = inv_res["preview_df"].head(50).style.apply(highlight_unmapped_rows, axis=1)
+            st.dataframe(styled_preview, use_container_width=True)
+
+            st.write("### Download Options:")
+            d_col1, d_col2 = st.columns(2)
+            with d_col1:
+                st.download_button(
+                    label="📥 Download Updated CSV (For Shopify)",
+                    data=inv_res["csv_bytes"],
+                    file_name="inventory_export_updated.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                    type="primary",
+                )
+            with d_col2:
+                st.download_button(
+                    label="📊 Download Highlighted Excel (.xlsx)",
+                    data=inv_res["excel_bytes"],
+                    file_name="inventory_export_highlighted.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
