@@ -8,7 +8,6 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from reco_engine import (
-    APPS_SCRIPT_TEMPLATE,
     add_month_columns,
     apply_cost_file,
     apply_cost_master_to_df,
@@ -22,9 +21,7 @@ from reco_engine import (
     build_sku_action_plan,
     classify_table,
     detect_month_tag,
-    get_gsheet_status,
     harvest_and_sync_costs_from_df,
-    load_cost_master,
     normalize_direct_marketplace,
     normalize_oms_guru,
     normalize_snapdeal,
@@ -49,41 +46,8 @@ gst_rate = 0.0
 
 # --- SIDEBAR SETTINGS ---
 with st.sidebar:
-    st.header("⚙️ Reco & P&L Settings")
-    default_mp_name = (
-        st.text_input(
-            "Default Marketplace Name (Direct Files)",
-            value="",
-            placeholder="e.g., Flipkart, Amazon, Myntra",
-            help="Agar direct marketplace file me channel name column na ho to ye naam use hoga.",
-        ).strip()
-        or "Marketplace"
-    )
     if st.button("⬅️ Back to Home", use_container_width=True):
         st.switch_page("app.py")
-    st.divider()
-    st.subheader("☁️ Google Sheet Cost Sync")
-    gs_mode, gs_label = get_gsheet_status()
-    st.caption(gs_label)
-    _master_costs = load_cost_master()
-    st.caption(f"💾 Saved SKU Cost Library: **{len(_master_costs)}** SKUs")
-    with st.expander("🔗 Connect Google Sheet (1-Time Setup)", expanded=False):
-        st.caption("Streamlit Cloud `Secrets` me `COST_SHEET_WEBHOOK_URL` dalein ya yahan paste karein:")
-        wh_in = st.text_input(
-            "Apps Script Web App URL:",
-            value=st.session_state.get("gsheet_webhook_override", ""),
-            placeholder="https://script.google.com/macros/s/.../exec",
-            key="gsheet_wh_input",
-        )
-        if wh_in.strip() != st.session_state.get("gsheet_webhook_override", ""):
-            st.session_state["gsheet_webhook_override"] = wh_in.strip()
-            st.session_state.pop("gsheet_cost_cache", None)
-            st.rerun()
-        if st.button("🔄 Refresh Costs from Sheet", use_container_width=True):
-            load_cost_master(force_remote=True)
-            st.rerun()
-        st.caption("Google Sheet -> Extensions -> Apps Script me ye code paste karke Web App deploy karein:")
-        st.code(APPS_SCRIPT_TEMPLATE, language="javascript")
 
 # --- STEP 1: SOURCE SELECTION ---
 SOURCE_MODES = {
@@ -222,11 +186,11 @@ else:
                         elif ftype == "DIRECT_PAYMENT":
                             direct_payments.append(raw_tbl)
                         elif ftype == "DIRECT_ADS":
-                            ads_tables.append(parse_ads_table(raw_tbl, tbl_name, default_mp_name))
+                            ads_tables.append(parse_ads_table(raw_tbl, tbl_name, "AUTO"))
 
                 all_norms = list(legacy_norms)
                 if direct_orders or direct_payments:
-                    all_norms.append(normalize_direct_marketplace(direct_orders, direct_payments, default_mp_name))
+                    all_norms.append(normalize_direct_marketplace(direct_orders, direct_payments, "AUTO"))
 
                 if not all_norms:
                     status.update(label="❌ Koi Order ya Payment table detect nahi hui", state="error")
@@ -235,13 +199,12 @@ else:
                 else:
                     df = pd.concat(all_norms, ignore_index=True)
                     df = add_month_columns(df)
-                    df, auto_cost_filled = apply_cost_master_to_df(df)
+                    df, _ = apply_cost_master_to_df(df)
                     ads_df = pd.concat(ads_tables, ignore_index=True) if ads_tables else pd.DataFrame()
                     st.session_state["reco_parsed_data"] = {
                         "df": df,
                         "ads_df": ads_df,
                         "detected_log": detected_log,
-                        "auto_cost_filled": auto_cost_filled,
                     }
                     status.update(label=f"✅ {len(df):,} Order rows parsed successfully!", state="complete", expanded=False)
 
@@ -250,13 +213,11 @@ else:
             df = parsed_state["df"]
             ads_df = parsed_state["ads_df"]
             st.caption("Detected Tables: " + " | ".join(parsed_state["detected_log"]))
-            if parsed_state.get("auto_cost_filled", 0) > 0:
-                st.success(f"💾 Master SKU Cost Library se **{parsed_state['auto_cost_filled']:,}** rows ki Product Cost automatic fill ho gayi!")
 
             zero_cost_ratio = (df["Effective_COGS"] == 0).mean() if len(df) > 0 else 0
             cost_ready = True
             if zero_cost_ratio > 0.50:
-                st.warning("⚠️ Uploaded files me Product Cost (COGS) missing hai! Accurate Profit & GST calculation ke liye SKU Cost upload karein ya Skip karein.")
+                st.warning("⚠️ Uploaded files me Product Cost (COGS) missing hai! Accurate Profit calculation ke liye SKU Cost upload karein ya Skip karein.")
                 c1, c2, c3 = st.columns([1.2, 1.5, 1])
                 with c1:
                     tmpl_bytes = build_cost_template(df)
@@ -268,13 +229,12 @@ else:
                     )
                 with c2:
                     cost_upload = st.file_uploader("Upload Filled Cost File (XLSX/CSV)", type=["xlsx", "xls", "csv"], key="reco_cost_up")
-                    save_master_chk = st.checkbox("Save these costs to Master SKU Cost Library (Next time auto-fill hoga)", value=True, key="reco_save_master")
                 with c3:
                     skip_cost = st.checkbox("Skip Cost & Continue (COGS = 0)", value=False, key="reco_skip_cost")
 
                 if cost_upload is not None:
-                    df = apply_cost_file(df, cost_upload, save_to_master=save_master_chk)
-                    st.success("✅ Product Cost apply ho gayi!" + (" (Master Library me save bhi ho gayi)" if save_master_chk else ""))
+                    df = apply_cost_file(df, cost_upload, save_to_master=True)
+                    st.success("✅ Product Cost apply ho gayi!")
                 elif not skip_cost:
                     cost_ready = False
                     st.info("👆 P&L generate karne ke liye ya to filled Cost file upload karein ya 'Skip Cost & Continue' tick karein.")
@@ -290,7 +250,7 @@ else:
                         parent_df = build_parent_style_summary(sku_act_df)
                         reprice_bytes, reprice_cnt = build_reprice_export(sku_act_df)
                         excel_bytes, ordered_mps = build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate)
-                        synced_cnt, sync_msg = harvest_and_sync_costs_from_df(df)
+                        harvest_and_sync_costs_from_df(df)
                         build_st.update(label="✅ Complete P&L & Action Plan Ready!", state="complete", expanded=False)
                     st.session_state["reco_final_result"] = {
                         "month_tag": month_tag,
@@ -305,8 +265,6 @@ else:
                         "has_ads": not ads_df.empty,
                         "excel_bytes": excel_bytes,
                         "ordered_mps": ordered_mps,
-                        "synced_cnt": synced_cnt,
-                        "sync_msg": sync_msg,
                     }
 
         res = st.session_state.get("reco_final_result")
@@ -316,8 +274,6 @@ else:
                 f"🎉 Master Reconciliation Ready! **{len(res['ordered_mps'])}** Channel Tab(s) + "
                 f"**{len(res['monthly_df'])}** Month(s) Comparison + SKU Action Plan"
             )
-            if res.get("synced_cnt", 0) > 0:
-                st.info(f"☁️ Cost Auto-Sync: **{res['synced_cnt']}** SKU / Master-SKU costs updated ({res.get('sync_msg', '')})")
             st.download_button(
                 label=f"⬇️ Download Master Reco & Action Plan Excel (Payment_Reco_Master_{res['month_tag']}.xlsx)",
                 data=res["excel_bytes"],

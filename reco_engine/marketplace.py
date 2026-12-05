@@ -12,6 +12,26 @@ from reco_engine.common import (
 )
 
 
+def detect_marketplace_from_table(raw_df, source_name="") -> str:
+    """Auto-detect Marketplace name from filename, sheet name, and column headers."""
+    sname = str(source_name or "").lower()
+    cols_str = " ".join(norm_col_key(c) for c in raw_df.columns)
+
+    if "flipkart" in sname or "fsn" in cols_str or "order item id" in cols_str or "bank settlement value" in cols_str:
+        return "Flipkart"
+    if "amazon" in sname or "asin" in cols_str or "amazon-order-id" in cols_str:
+        return "Amazon"
+    if "myntra" in sname or "ppmp" in sname or "style id" in cols_str:
+        return "Myntra"
+    if "ajio" in sname or "jiomart" in sname:
+        return "Ajio"
+    if "meesho" in sname or "sub order no" in cols_str:
+        return "Meesho"
+    if "snapdeal" in sname or "supc" in cols_str:
+        return "Snapdeal"
+    return "Marketplace"
+
+
 def classify_table(raw_df, source_name):
     cols_norm = {norm_col_key(c): c for c in raw_df.columns}
     sname = source_name.lower()
@@ -57,7 +77,9 @@ def classify_table(raw_df, source_name):
     return "UNKNOWN"
 
 
-def parse_ads_table(raw_df, source_name, mp_name):
+def parse_ads_table(raw_df, source_name, mp_name=None):
+    if not mp_name or mp_name == "AUTO":
+        mp_name = detect_marketplace_from_table(raw_df, source_name)
     cols_norm = {norm_col_key(c): c for c in raw_df.columns}
     df = raw_df.copy()
 
@@ -101,7 +123,10 @@ def parse_ads_table(raw_df, source_name, mp_name):
     return ad_norm
 
 
-def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name):
+def normalize_direct_marketplace(order_dfs, payment_dfs, mp_name=None):
+    if not mp_name or mp_name == "AUTO":
+        sample_df = order_dfs[0] if order_dfs else (payment_dfs[0] if payment_dfs else pd.DataFrame())
+        mp_name = detect_marketplace_from_table(sample_df, "") if not sample_df.empty else "Marketplace"
     if order_dfs:
         ord_raw = pd.concat(order_dfs, ignore_index=True)
         o_cols = {norm_col_key(c): c for c in ord_raw.columns}
