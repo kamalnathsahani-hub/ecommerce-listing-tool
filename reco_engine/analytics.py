@@ -18,11 +18,10 @@ def build_channel_summary(df, gst_rate=0.0):
         del_pay = np.where(d["Actual_Settlement"] != 0, d["Actual_Settlement"], d["Expected_Settlement"]).sum()
         pf_val = grp["Protection_Fund"].sum()
         cogs_val = d["Effective_COGS"].sum()
-        gst_val = cogs_val * (gst_rate / 100.0)
         ret_chg = grp["Return_Charge"].sum()
         rto_chg = grp["RTO_Charge"].sum() if "RTO_Charge" in grp.columns else 0.0
         bad_loss = grp["Bad_Return_Loss"].sum()
-        net_prof = (del_pay + pf_val) - cogs_val - gst_val - ret_chg - rto_chg - bad_loss
+        net_prof = (del_pay + pf_val) - cogs_val - ret_chg - rto_chg - bad_loss
 
         rows.append(
             {
@@ -37,7 +36,6 @@ def build_channel_summary(df, gst_rate=0.0):
                 "Delivered Payout (₹)": round(del_pay, 2),
                 "Protection Fund (₹)": round(pf_val, 2),
                 "Product Cost (₹)": round(cogs_val, 2),
-                "Purchase GST (₹)": round(gst_val, 2),
                 "Return Charges (₹)": round(ret_chg + rto_chg, 2),
                 "Bad/Lost Loss (₹)": round(bad_loss, 2),
                 "True Net Profit (₹)": round(net_prof, 2),
@@ -89,11 +87,10 @@ def build_month_comparison(df, ads_df=None, gst_rate=0.0):
         del_pay = np.where(d["Actual_Settlement"] != 0, d["Actual_Settlement"], d["Expected_Settlement"]).sum()
         pf_val = grp["Protection_Fund"].sum()
         cogs_val = d["Effective_COGS"].sum()
-        gst_val = cogs_val * (gst_rate / 100.0)
         ret_chg = grp["Return_Charge"].sum() + (grp["RTO_Charge"].sum() if "RTO_Charge" in grp.columns else 0.0)
         bad_loss = grp["Bad_Return_Loss"].sum()
         ad_spend = ads_by_month.get(mk, untagged_per_month if mk != "9999-99" else 0.0)
-        net_prof = (del_pay + pf_val) - cogs_val - gst_val - ret_chg - bad_loss - ad_spend
+        net_prof = (del_pay + pf_val) - cogs_val - ret_chg - bad_loss - ad_spend
 
         monthly_rows.append(
             {
@@ -109,7 +106,6 @@ def build_month_comparison(df, ads_df=None, gst_rate=0.0):
                 "Delivered Payout (₹)": round(del_pay, 2),
                 "Protection Fund (₹)": round(pf_val, 2),
                 "Product Cost (₹)": round(cogs_val, 2),
-                "Purchase GST (₹)": round(gst_val, 2),
                 "Return Charges (₹)": round(ret_chg, 2),
                 "Bad/Lost Loss (₹)": round(bad_loss, 2),
                 "Ad Spend (₹)": round(ad_spend, 2),
@@ -135,7 +131,6 @@ def build_month_comparison(df, ads_df=None, gst_rate=0.0):
         "Delivered Payout (₹)",
         "Protection Fund (₹)",
         "Product Cost (₹)",
-        "Purchase GST (₹)",
         "Return Charges (₹)",
         "Bad/Lost Loss (₹)",
         "Ad Spend (₹)",

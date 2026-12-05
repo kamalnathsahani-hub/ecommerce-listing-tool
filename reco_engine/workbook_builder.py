@@ -47,7 +47,7 @@ def build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate=0.0):
     ws_cmp.views.sheetView[0].showGridLines = True
     ws_cmp["A1"] = f"MULTI-MONTH SIDE-BY-SIDE P&L COMPARISON & CHANNEL SUMMARY ({month_tag})"
     ws_cmp["A1"].font = FONT_SHEET_TITLE
-    ws_cmp["A2"] = f"Purchase GST Rate: {gst_rate}% | Har mahine ka data side-by-side compare karein"
+    ws_cmp["A2"] = "Har mahine ka data side-by-side compare karein"
     ws_cmp["A2"].font = FONT_NOTE_HINT
 
     _, side_df = build_month_comparison(df, ads_df, gst_rate)

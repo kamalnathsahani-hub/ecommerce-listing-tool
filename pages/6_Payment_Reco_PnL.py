@@ -8,6 +8,7 @@ if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
 from reco_engine import (
+    APPS_SCRIPT_TEMPLATE,
     add_month_columns,
     apply_cost_file,
     apply_cost_master_to_df,
@@ -21,6 +22,8 @@ from reco_engine import (
     build_sku_action_plan,
     classify_table,
     detect_month_tag,
+    get_gsheet_status,
+    harvest_and_sync_costs_from_df,
     load_cost_master,
     normalize_direct_marketplace,
     normalize_oms_guru,
@@ -42,17 +45,11 @@ st.caption(
     "Multi-Month Side-by-Side Comparison + SKU & Style Action Plan"
 )
 
+gst_rate = 0.0
+
 # --- SIDEBAR SETTINGS ---
 with st.sidebar:
     st.header("⚙️ Reco & P&L Settings")
-    gst_rate = st.number_input(
-        "Purchase GST % on Product Cost",
-        min_value=0.0,
-        max_value=28.0,
-        value=5.0,
-        step=0.5,
-        help="Delivered Product Cost par ye GST % alag se P&L me count hoga (0% karne par exclude ho jayega).",
-    )
     default_mp_name = (
         st.text_input(
             "Default Marketplace Name (Direct Files)",
@@ -65,8 +62,28 @@ with st.sidebar:
     if st.button("⬅️ Back to Home", use_container_width=True):
         st.switch_page("app.py")
     st.divider()
+    st.subheader("☁️ Google Sheet Cost Sync")
+    gs_mode, gs_label = get_gsheet_status()
+    st.caption(gs_label)
     _master_costs = load_cost_master()
     st.caption(f"💾 Saved SKU Cost Library: **{len(_master_costs)}** SKUs")
+    with st.expander("🔗 Connect Google Sheet (1-Time Setup)", expanded=False):
+        st.caption("Streamlit Cloud `Secrets` me `COST_SHEET_WEBHOOK_URL` dalein ya yahan paste karein:")
+        wh_in = st.text_input(
+            "Apps Script Web App URL:",
+            value=st.session_state.get("gsheet_webhook_override", ""),
+            placeholder="https://script.google.com/macros/s/.../exec",
+            key="gsheet_wh_input",
+        )
+        if wh_in.strip() != st.session_state.get("gsheet_webhook_override", ""):
+            st.session_state["gsheet_webhook_override"] = wh_in.strip()
+            st.session_state.pop("gsheet_cost_cache", None)
+            st.rerun()
+        if st.button("🔄 Refresh Costs from Sheet", use_container_width=True):
+            load_cost_master(force_remote=True)
+            st.rerun()
+        st.caption("Google Sheet -> Extensions -> Apps Script me ye code paste karke Web App deploy karein:")
+        st.code(APPS_SCRIPT_TEMPLATE, language="javascript")
 
 # --- STEP 1: SOURCE SELECTION ---
 SOURCE_MODES = {
@@ -273,6 +290,7 @@ else:
                         parent_df = build_parent_style_summary(sku_act_df)
                         reprice_bytes, reprice_cnt = build_reprice_export(sku_act_df)
                         excel_bytes, ordered_mps = build_master_workbook(df, ads_df, ad_perf_df, month_tag, gst_rate)
+                        synced_cnt, sync_msg = harvest_and_sync_costs_from_df(df)
                         build_st.update(label="✅ Complete P&L & Action Plan Ready!", state="complete", expanded=False)
                     st.session_state["reco_final_result"] = {
                         "month_tag": month_tag,
@@ -287,6 +305,8 @@ else:
                         "has_ads": not ads_df.empty,
                         "excel_bytes": excel_bytes,
                         "ordered_mps": ordered_mps,
+                        "synced_cnt": synced_cnt,
+                        "sync_msg": sync_msg,
                     }
 
         res = st.session_state.get("reco_final_result")
@@ -296,6 +316,8 @@ else:
                 f"🎉 Master Reconciliation Ready! **{len(res['ordered_mps'])}** Channel Tab(s) + "
                 f"**{len(res['monthly_df'])}** Month(s) Comparison + SKU Action Plan"
             )
+            if res.get("synced_cnt", 0) > 0:
+                st.info(f"☁️ Cost Auto-Sync: **{res['synced_cnt']}** SKU / Master-SKU costs updated ({res.get('sync_msg', '')})")
             st.download_button(
                 label=f"⬇️ Download Master Reco & Action Plan Excel (Payment_Reco_Master_{res['month_tag']}.xlsx)",
                 data=res["excel_bytes"],

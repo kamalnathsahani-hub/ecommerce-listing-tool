@@ -7,3 +7,5 @@ xlutils
 pypdf
 pandas
 numpy
+gspread
+google-auth
