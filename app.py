@@ -46,11 +46,7 @@ TOOL_DETAILS = {
     },
     "6_Payment_Reco.py": {
         "icon": "🧾",
-        "desc": "Reconcile marketplace settlements, returns, and payment payouts (v3.0)."
-    },
-    "8_Payment_Reco_Trial.py": {
-        "icon": "📑",
-        "desc": "Universal Payment + PLA/PCA Ad Reconciliation & Purchase GST (DN) engine (v4.1)."
+        "desc": "Unified OMS Guru, Uniware & Direct Marketplace Payment + Ads Reco with Multi-Month Comparison & SKU Action Plan."
     },
     "9_Monthly_PnL.py": {
         "icon": "📈",
